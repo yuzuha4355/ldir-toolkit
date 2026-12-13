@@ -16,7 +16,7 @@ export PATH
 # NOTE: 変数名を VERSION にしないこと。/etc/os-release も VERSION を定義しており、
 #       source されると上書きされる（v0.2.1 でマニフェストに OS のバージョンが
 #       記録されていた原因）。
-LDIR_VERSION="0.4.1"
+LDIR_VERSION="0.4.2"
 export LDIR_VERSION
 
 # スクリプトディレクトリ取得（先に確定）
@@ -412,7 +412,7 @@ for module in "${MODULES[@]}"; do
 done
 
 # 予備を消して、ハッシュ一覧と manifest の残りを書く余地を作る
-rm -f "${RESERVE}"
+rm -f "${RESERVE}" "${METADATA_DIR}/.warned_once"
 if [[ ${OUTPUT_FULL} -eq 1 ]]; then
     manifest_add "${PENDING[@]}" || true
     for module in ${NOT_RUN}; do
@@ -421,6 +421,13 @@ if [[ ${OUTPUT_FULL} -eq 1 ]]; then
     manifest_add "" "=== Output Device Full ===" \
         "The output device filled up during ${FULL_AT}. Files written by that module may be incomplete;" \
         "the modules marked 'not run' were not executed. The hash list covers what was written." || true
+fi
+
+# 名前に改行を含むファイル・ディレクトリは、改行を %0A と書いた名前に直す。BusyBox の sha256sum は
+# そういう名前を 1 行に書けず、ハッシュ一覧の検証がその 1 件で失敗する（v0.4.1 の検証の指摘 6）
+ldir_normalize_names "${COLLECTION_DIR}" "${METADATA_DIR}/renamed_files.txt" || true
+if [[ ${LDIR_RENAMED:-0} -gt 0 ]]; then
+    log_info "${LDIR_RENAMED} name(s) containing a newline were stored with %0A in its place (see metadata/renamed_files.txt)"
 fi
 
 # 収集統計

@@ -41,46 +41,73 @@ web_copy() {
     ldir_copy_user_files "$home" "$user" "${WEB_EXCLUDED}" "${pairs[@]}"
 }
 
+# プロファイルの置き場（ホームからの相対パス:収集物での名前）。
+# 配布元のパッケージのほか、snap と Flatpak の置き場も見る。Ubuntu 22.04 以降のデスクトップは
+# Firefox が snap で入り、プロファイルは ~/snap/firefox/common/.mozilla/firefox にある
+# （v0.4.1 までは ~/.mozilla/firefox だけを見ていて、full モードでも履歴が取れなかった。
+# 第三者検証の指摘 4）。
+FIREFOX_ROOTS=(
+    ".mozilla/firefox:firefox"
+    "snap/firefox/common/.mozilla/firefox:firefox-snap"
+    ".var/app/org.mozilla.firefox/.mozilla/firefox:firefox-flatpak"
+)
+# Google Chrome / Chromium / Brave / Edge（同じ形式のプロファイル）
+CHROMIUM_ROOTS=(
+    ".config/google-chrome:chrome"
+    ".config/chromium:chromium"
+    ".config/BraveSoftware/Brave-Browser:brave"
+    ".config/microsoft-edge:edge"
+    "snap/chromium/common/chromium:chromium-snap"
+    ".var/app/com.google.Chrome/config/google-chrome:chrome-flatpak"
+    ".var/app/org.chromium.Chromium/config/chromium:chromium-flatpak"
+    ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser:brave-flatpak"
+    ".var/app/com.microsoft.Edge/config/microsoft-edge:edge-flatpak"
+)
+
 while IFS=$'\t' read -r username user_home _; do
     if [[ -z "$user_home" || ! -d "$user_home" ]]; then
         continue
     fi
     log_debug "Checking browser data for user: ${username}"
 
-    # Firefox
-    if [[ -d "${user_home}/.mozilla/firefox/" ]]; then
-        log_info "  - Firefox profiles found"
-        for profile in "${user_home}/.mozilla/firefox/"*.default* "${user_home}/.mozilla/firefox/"*release*; do
-            if [[ -d "$profile" ]]; then
-                profile_name="$(basename "$profile")"
-                label="$(ldir_item_label "$username" "$profile")"
-                log_info "    - Profile: ${profile_name}"
-                d="${WEB_DIR}/firefox_${label}_${profile_name}"
-                mkdir -p "$d"
-                # 履歴・ブックマーク、Cookie、ダウンロード履歴、フォーム履歴、セッション、
-                # パスワード（暗号化されている）
-                web_copy "$user_home" "$username" "$profile" "$d" \
-                    places.sqlite places.sqlite-wal cookies.sqlite downloads.sqlite formhistory.sqlite \
-                    sessionstore.jsonlz4 logins.json key4.db
-                ldir_copy_user_tree "$user_home" "$username" "${WEB_EXCLUDED}" \
-                    "${profile#"${user_home%/}/"}/sessionstore-backups" "${d}/sessionstore-backups"
-            fi
-        done
-    fi
-
-    # Google Chrome / Chromium / Brave / Edge（同じ形式のプロファイル）
-    for browser in google-chrome:chrome chromium:chromium BraveSoftware/Brave-Browser:brave microsoft-edge:edge; do
-        bdir="${browser%%:*}"; bname="${browser##*:}"
-        [[ -d "${user_home}/.config/${bdir}/" ]] || continue
+    # Firefox: プロファイルの名前は自由に付けられる（<乱数>.default-release に限らない）ので、
+    # 履歴か Cookie の DB、または prefs.js があるディレクトリをプロファイルとみなす
+    for entry in "${FIREFOX_ROOTS[@]}"; do
+        broot="${user_home%/}/${entry%%:*}"; bname="${entry##*:}"
+        [[ -d "${broot}" ]] || continue
         log_info "  - ${bname} profiles found"
-        for profile in "${user_home}/.config/${bdir}/Default" "${user_home}/.config/${bdir}/Profile"*; do
+        for profile in "${broot}"/*/; do
+            profile="${profile%/}"
+            [[ -d "$profile" ]] || continue
+            [[ -e "${profile}/places.sqlite" || -e "${profile}/cookies.sqlite" || -e "${profile}/prefs.js" \
+                || -L "${profile}/places.sqlite" || -L "${profile}/cookies.sqlite" ]] || continue
+            profile_name="$(basename "$profile")"
+            label="$(ldir_item_label "$username" "$profile")"
+            log_info "    - Profile: ${profile_name}"
+            d="${WEB_DIR}/${bname}_${label}_${profile_name}"
+            mkdir -p "$d"
+            # 履歴・ブックマーク、Cookie、ダウンロード履歴、フォーム履歴、セッション、
+            # パスワード（暗号化されている）
+            web_copy "$user_home" "$username" "$profile" "$d" \
+                places.sqlite places.sqlite-wal cookies.sqlite downloads.sqlite formhistory.sqlite \
+                sessionstore.jsonlz4 logins.json key4.db
+            ldir_copy_user_tree "$user_home" "$username" "${WEB_EXCLUDED}" \
+                "${profile#"${user_home%/}/"}/sessionstore-backups" "${d}/sessionstore-backups"
+        done
+    done
+
+    for entry in "${CHROMIUM_ROOTS[@]}"; do
+        broot="${user_home%/}/${entry%%:*}"; bname="${entry##*:}"
+        [[ -d "${broot}/" ]] || continue
+        log_info "  - ${bname} profiles found"
+        for profile in "${broot}/Default" "${broot}/Profile"*; do
             if [[ -d "$profile" ]]; then
                 profile_name="$(basename "$profile")"
                 label="$(ldir_item_label "$username" "$profile")"
                 log_info "    - Profile: ${profile_name}"
                 d="${WEB_DIR}/${bname}_${label}_${profile_name}"
                 mkdir -p "$d"
-                case "${bname}" in
+                case "${bname%%-*}" in
                     chrome)
                         # 履歴、Cookie、ログインデータ（暗号化）、ブックマーク、トップサイト、
                         # Web Data（フォーム履歴等）、セッション

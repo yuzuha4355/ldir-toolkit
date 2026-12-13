@@ -302,6 +302,113 @@ run_limited() {
 LDIR_PRIVATE_KEY_RE='-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----|PuTTY-User-Key-File'
 LDIR_NL=$'\n'
 
+# ldir_mask_private_keys: 秘密鍵の本体だけを伏せるフィルタ（stdin -> stdout）。伏せた箇所の数を
+# 標準エラーに 1 行で出す（0 = 何も伏せていない）。
+#
+# ホームから写すテキストのファイル（履歴、シェルの初期化ファイル等）用。v0.4.1 は、目印の文字列
+# （-----BEGIN ... PRIVATE KEY-----）が 1 か所あるだけでファイル全体を対象外にしていたので、
+# 鍵を探す grep を打った攻撃者の履歴が丸ごと取れず、1 行足すだけで履歴や .bashrc を収集から
+# 外せた（第三者検証の指摘 1）。ここでは鍵の本体の形をした行だけを伏せ、残りはそのまま通す:
+#   - BEGIN の行の後に続く、base64 だけの行（最初の 1 行は 40 文字以上。実物は 64〜76 文字）。
+#     40 文字未満の base64 の行は鍵の最後の行とみなし、そこで終わる（作り物の BEGIN の後ろに
+#     短いコマンドを並べても、伏せられるのは 1 行まで）。BEGIN と本体の間のヘッダ（Proc-Type:
+#     DEK-Info: Version: Comment: 等）と空行、END の行は残す
+#   - 1 行に書かれた鍵（JSON や環境変数で改行を \n と書いたもの）: BEGIN と END の間に 40 文字
+#     以上の base64 の並びがあれば、その間を伏せる
+#   - PuTTY の鍵: Private-Lines: N の後の N 行
+# 行頭・行末の空白、CR、引用符、行継続は判定の前に外す（YAML の字下げ、ソースに埋めた鍵）。
+# 改行を挟まずに書かれた鍵等、この形でないものは伏せられない（仕様書 10 章）。
+# NUL を含むファイルには使わない（awk の実装によって NUL で行が切れる）。
+# shellcheck disable=SC2016  # awk のプログラム
+LDIR_MASK_KEYS_AWK='
+function trimmed(s,   t) {
+    t = s
+    gsub(/\\[nr]/, "", t)
+    gsub(/^[ \t\r"\047+,;\\]+/, "", t)
+    gsub(/[ \t\r"\047+,;\\]+$/, "", t)
+    return t
+}
+function is_b64(t) { return t != "" && t !~ /[^A-Za-z0-9+\/=]/ }
+function long_run(s,   t) {
+    t = s
+    while (match(t, /[A-Za-z0-9+\/=]+/)) {
+        if (RLENGTH >= 40) return 1
+        t = substr(t, RSTART + RLENGTH)
+    }
+    return 0
+}
+function flush() {
+    if (n > 0) { print "<redacted: " n " line(s) of private key material>"; total += n; n = 0 }
+}
+BEGIN {
+    B = "-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----"
+    E = "-----END [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----"
+    state = 0; n = 0; total = 0; pleft = 0; putty = 0; hdr = 0
+}
+{
+    line = $0
+    if (pleft > 0) {
+        if (is_b64(trimmed(line))) { n++; if (--pleft == 0) flush(); next }
+        pleft = 0; flush()
+    }
+    if (state == 2 && match(line, E) && RSTART > 1 && is_b64(trimmed(substr(line, 1, RSTART - 1)))) {
+        n++; line = substr(line, RSTART)
+    }
+    if (state == 2) {
+        t = trimmed(line)
+        if (line !~ E && is_b64(t)) {
+            n++
+            if (length(t) < 40) { flush(); state = 0 }
+            next
+        }
+        flush(); state = 0
+    } else if (state == 1) {
+        t = trimmed(line)
+        if (line !~ E && is_b64(t) && length(t) >= 40) { state = 2; n = 1; next }
+        if (line !~ B && ++hdr <= 20 && (t == "" || line ~ /^[ \t]*(Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID):/)) {
+            print line; next
+        }
+        state = 0
+    }
+    if (line ~ /^PuTTY-User-Key-File-[0-9]+:/) putty = 1
+    if (putty && line ~ /^Private-Lines:[ \t]*[0-9]+/) {
+        v = line; sub(/^Private-Lines:[ \t]*/, "", v)
+        pleft = v + 0; n = 0
+        print line; next
+    }
+    out = ""; rest = line; guard = 0
+    while (match(rest, B) && ++guard < 50) {
+        out = out substr(rest, 1, RSTART + RLENGTH - 1)
+        rest = substr(rest, RSTART + RLENGTH)
+        if (match(rest, E)) {
+            mid = substr(rest, 1, RSTART - 1)
+            endm = substr(rest, RSTART, RLENGTH)
+            rest = substr(rest, RSTART + RLENGTH)
+            if (long_run(mid)) { mid = "<redacted:" length(mid) " chars of private key material>"; total++ }
+            out = out mid endm
+            state = 0
+        } else {
+            t = trimmed(rest)
+            if (is_b64(t) && length(t) >= 40) {
+                rest = "<redacted:" length(rest) " chars of private key material>"; total++
+                state = 2; n = 0
+            } else {
+                state = 1; hdr = 0
+            }
+            break
+        }
+    }
+    print out rest
+}
+END {
+    flush()
+    print total + 0 > "/dev/stderr"
+}'
+
+ldir_mask_private_keys() {
+    LC_ALL=C awk "${LDIR_MASK_KEYS_AWK}"
+}
+
 # _ldir_kind_into <パス>: リンクをたどった先の種別を LDIR_KIND に入れる（fork しない）
 _ldir_kind_into() {
     if [[ ! -e "$1" ]]; then LDIR_KIND="missing"
@@ -346,30 +453,96 @@ _ldir_dirs_root_only() {
     return 1
 }
 
-# _ldir_link_trusted <リンク> <たどった先（readlink -f）> <file|dir>
-# リンクが root にしか変えられないものなら 0。次のディレクトリをすべて確かめる:
-#   - リンクのあるディレクトリと、その上のすべて（書かれたパスどおりと、実際の場所の両方）
-#   - リンク先の上のディレクトリ。リンク先がファイルなら、それを直接含むディレクトリは除く
+# _ldir_link_trusted <リンク> <たどった先（readlink -f）> <file|dir|logdir>
+# リンクの行き先を root 以外が変えられないなら 0。パスを先頭から 1 要素ずつたどり（途中のディレクトリの
+# リンクと、リンクの先のリンクも含む）、次のディレクトリがすべて root しか書けないことを確かめる:
+#   - たどったリンク 1 つ 1 つについて、そのリンクのあるディレクトリ（実際の場所）と、その上のすべて
+#   - 最後に着いた先の上のディレクトリ。着いた先がファイルなら、それを直接含むディレクトリは除く
 #     （/etc/resolv.conf の先の /run/systemd/resolve はサービスの持ち物。そこでの差し替えは、
 #     たどらないコピー（cp -a）と時間の上限、写した後の確認で防ぐ）
+# v0.4.1 までは最初のリンクの場所と readlink -f の結果だけを見ていたので、root が置いたリンクの先が
+# 利用者の書ける場所のリンクだと（/etc/hosts.allow -> /home/bob/hosts.allow -> /root/...）、その先を
+# 利用者が決められた（第三者検証の指摘 2）。
+# 種別:
+#   file    着いた先はファイル
+#   dir     着いた先はディレクトリ。それ自身も root しか書けないこと（中を普通に読むコピー用）
+#   logdir  ログのディレクトリ（collect_log_group 用）。着いた先のディレクトリ自身はサービスの持ち物でよい
+#           （/var/log/mysql が実ディレクトリのときと同じ。中は場所を固定してリンクをたどらずに写す）。
+#           また、リンクのあるディレクトリ（Ubuntu の /var/log は root:syslog 775）は、root の持ち物で
+#           other が書けず、リンク自体が root の持ち物なら、グループが書けてもよい（グループの者は
+#           root の持ち物のリンクを作れない）
 _ldir_link_trusted() {
-    local link="$1" target="$2" kind="${3:-file}" d
+    local link="$1" target="$2" kind="${3:-file}"
+    local cur="" rest c p t d s m final="" own="" hops=0
     local -a dirs=()
     LDIR_UNTRUSTED=""
     if [[ "$link" != /* || "$target" != /* ]]; then
         LDIR_UNTRUSTED="(not an absolute path)"
         return 1
     fi
-    d="${link%/*}"; [[ -n "$d" ]] || d=/
-    _ldir_prefixes_into "$d"; dirs+=("${LDIR_PREFIXES[@]}")
-    if d="$(cd -P -- "$d" 2>/dev/null && pwd -P)"; then
-        _ldir_prefixes_into "$d"; dirs+=("${LDIR_PREFIXES[@]}")
+    if [[ "$kind" = logdir ]]; then
+        d="${link%/*}"
+        own="$(cd -P -- "${d:-/}" 2>/dev/null && pwd -P)" || own=""
+        [[ -n "$own" ]] && own="${own%/}/${link##*/}"
+    fi
+    rest="${link#/}"
+    while [[ -n "$rest" ]]; do
+        c="${rest%%/*}"
+        if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+        case "$c" in
+            ""|.) continue ;;
+            ..)   cur="${cur%/*}"; continue ;;
+        esac
+        p="${cur}/${c}"
+        if [[ -L "$p" ]]; then
+            if (( ++hops > 40 )); then
+                LDIR_UNTRUSTED="(too many levels of symbolic links)"
+                return 1
+            fi
+            t="$(readlink -- "$p" 2>/dev/null)" || t=""
+            if [[ -z "$t" ]]; then LDIR_UNTRUSTED="$p"; return 1; fi
+            if [[ -n "$own" && "$p" == "$own" ]]; then
+                s="$(stat -c '%u %a' -- "${cur:-/}" 2>/dev/null)" || s=""
+                m="${s#* }"
+                if [[ "${s%% *}" != 0 || -z "$m" ]] || (( (${m: -1} & 2) != 0 )); then
+                    LDIR_UNTRUSTED="${cur:-/}"
+                    return 1
+                fi
+                if [[ "$(stat -c %u -- "$p" 2>/dev/null)" != 0 ]]; then
+                    LDIR_UNTRUSTED="${p} (a link that does not belong to root)"
+                    return 1
+                fi
+                d="${cur%/*}"
+                _ldir_prefixes_into "${d:-/}"
+            else
+                _ldir_prefixes_into "${cur:-/}"
+            fi
+            dirs+=("${LDIR_PREFIXES[@]}")
+            [[ "$t" == /* ]] && cur=""
+            rest="${t#/}${rest:+/${rest}}"
+            continue
+        fi
+        if [[ -d "$p" ]]; then
+            cur="$p"
+            continue
+        fi
+        if [[ ! -e "$p" || -n "${rest//[\/.]/}" ]]; then
+            LDIR_UNTRUSTED="(the target does not exist)"
+            return 1
+        fi
+        final="$p"
+        break
+    done
+    # 調べた経路の行き先が、呼び出し側が読むパス（readlink -f の結果）と同じであること
+    if [[ "${final:-${cur:-/}}" != "$target" ]]; then
+        LDIR_UNTRUSTED="(the path changed while it was being examined)"
+        return 1
     fi
     if [[ "$kind" = dir ]]; then
-        _ldir_prefixes_into "$target"
+        _ldir_prefixes_into "${cur:-/}"
     else
-        d="${target%/*}"; d="${d%/*}"; [[ -n "$d" ]] || d=/
-        _ldir_prefixes_into "$d"
+        d="${cur%/*}"
+        _ldir_prefixes_into "${d:-/}"
     fi
     dirs+=("${LDIR_PREFIXES[@]}")
     _ldir_dirs_root_only "${dirs[@]}"
@@ -435,7 +608,8 @@ _ldir_copy_symlink() {
         log_warn "Failed to copy: ${link} (symlink to ${target})"
         return 1
     fi
-    echo "${line}: copied the target's content as ${dst_path##*/}" >> "$note"
+    # 実際に読んだパス（リンクを最後までたどった先）も残す。リンク先の表記だけでは出所が分からない
+    echo "${line}: copied the target's content (${resolved}) as ${dst_path##*/}" >> "$note"
     return 0
 }
 
@@ -1014,17 +1188,21 @@ _ldir_log_copy_batch() (
 # 期間（LDIR_LOG_SINCE_EPOCH）より古いファイルは取らず、上限（LDIR_LOG_MAX_MB。呼び出し側が
 # LDIR_LOG_GROUP_CAP_MB を付けて呼べばそれ）を超える分は新しい順に取ったところで打ち切る。
 # 打ち切りは WARN。判定は全ファイル分を log_inventory.tsv に、群ごとの結果を log_summary.txt に残す。
-# シンボリックリンクは記録だけ残し、たどらない。パターンに一致したディレクトリがリンクの場合は、
-# root しか変えられないリンクのときだけたどる（/var/log は Ubuntu では syslog グループが書ける）。
+# シンボリックリンクは記録だけ残し、たどらない。パターンに一致したディレクトリがリンクの場合
+# （/var/log/mysql -> /data/log/mysql のように、ログの置き場を別のディスクへ移した構成）は、
+# 行き先を root 以外が変えられないときだけたどる（_ldir_link_trusted の logdir）。たどらなかった
+# ときは、その先のログが丸ごと取れていないので WARN。上限を超えたときの WARN には、呼び出し側が
+# LDIR_LOG_GROUP_CAP_OPT で渡したオプション名（既定 --log-max-mb）を書く。
 # /dev/null へのリンクは、ログを捨てている所見として WARN。
 # 結果は LDIR_LOG_GROUP_STATUS と LDIR_LOG_GROUP_COLLECTED（取ったファイル数）にも入れる。
 collect_log_group() {
     local group="$1" src_base="${2%/}" dest_base="${3%/}" report="$4"; shift 4
     local cutoff="${LDIR_LOG_SINCE_EPOCH:-0}" cap_mb="${LDIR_LOG_GROUP_CAP_MB:-${LDIR_LOG_MAX_MB:-0}}"
+    local cap_opt="${LDIR_LOG_GROUP_CAP_OPT:---log-max-mb}"
     local cap tmp="${report}/.${group}.loggroup.tmp"
     local fmt="%Y${LDIR_TAB}%s${LDIR_TAB}%y${LDIR_TAB}%n" nofmt="%Y${LDIR_TAB}%s${LDIR_TAB}%y"
     local p m start lstart pstart g d size hm path real rel dir prev="" where t w i best ldir pdir
-    local -a batch=() map_l=() map_p=()
+    local -a batch=() map_l=() map_p=() dirlinks=()
     local -A odd=() seen_link=()
     cap=$(( cap_mb * 1048576 ))
     LDIR_LOG_GROUP_STATUS=""; LDIR_LOG_GROUP_COLLECTED=0
@@ -1038,10 +1216,15 @@ collect_log_group() {
             [[ -e "$m" || -L "$m" ]] || continue
             if [[ -L "$m" ]]; then
                 t="$(run_limited 10 readlink -f -- "$m" 2>/dev/null)" || t=""
-                if [[ -d "$m" && -n "$t" ]] && _ldir_link_trusted "$m" "$t" dir; then
+                LDIR_UNTRUSTED=""
+                if [[ -d "$m" && -n "$t" ]] && _ldir_link_trusted "$m" "$t" logdir; then
                     start="${m%/}/"; lstart="$m"
                 else
                     printf '%s\0' "$m" >> "${tmp}.links"
+                    # ディレクトリへのリンクをたどらなかった: その先のログは丸ごと取れていない。黙って落とさない
+                    if [[ -d "$m" ]]; then
+                        dirlinks+=("${m} is a symbolic link to the directory ${t:-?} and was not followed (${LDIR_UNTRUSTED:-the path} can be changed by a user other than root)")
+                    fi
                     continue
                 fi
             elif [[ -d "$m" ]]; then
@@ -1050,6 +1233,8 @@ collect_log_group() {
                 start="$m"; lstart="${m%/*}"
             fi
             pstart="$(cd -P -- "$lstart" 2>/dev/null && pwd -P)" || continue
+            # たどったリンクは、確かめた行き先と同じ場所に着くこと（確かめた後の差し替え）
+            if [[ -L "$m" && "$pstart" != "$t" ]]; then continue; fi
             map_l+=("$lstart"); map_p+=("$pstart")
             # 改行・タブを含むパスは別に扱う（stat の出力を行で読むため。検証レポートの指摘 11）
             find "$start" "${LDIR_FIND_PRUNE[@]}" -type f ! -path "*${LDIR_NL}*" ! -path "*${LDIR_TAB}*" \
@@ -1119,21 +1304,24 @@ collect_log_group() {
             log_warn "[${group}] ${w} is a symbolic link to /dev/null: this log is being discarded (see ${where}/log_inventory.tsv)"
         done < "${tmp}.null"
     fi
+    for w in ${dirlinks[@]+"${dirlinks[@]}"}; do
+        log_warn "[${group}] ${w}: the logs there were NOT collected (see ${where}/log_inventory.tsv, decision symlink_not_followed; collect them separately if they are needed)"
+    done
     if [[ ! -s "${tmp}.final" ]]; then
         printf '%s\tnot_present\t-\t-\t%s\n' "$group" "$(_ldir_join_patterns "$src_base" "$@")" > "${tmp}.final"
     fi
     cat "${tmp}.final" >> "${report}/log_inventory.tsv"
 
     # 群ごとの集計（fo: 何も取れなかったときの、上限を超えた最新のファイルのサイズ）
-    local stats n_col b_col n_cap b_cap n_old n_fail n_link fo status detail
+    local stats n_col b_col n_cap b_cap n_old n_fail n_link fo mf status detail
     stats="$(awk -F'\t' '
         $2 == "collected"            { nc++; bc += $3 }
         $2 == "over_cap"             { if (!no) fo = $3; no++; bo += $3 }
         $2 == "older_than_period"    { np++ }
-        $2 == "copy_failed"          { nf++ }
+        $2 == "copy_failed"          { nf++; if ($3 + 0 > mf) mf = $3 + 0 }
         $2 == "symlink_not_followed" { nl++ }
-        END { printf "%d %d %d %d %d %d %d %d", nc, bc, no, bo, np, nf, nl, fo }' "${tmp}.final")"
-    read -r n_col b_col n_cap b_cap n_old n_fail n_link fo <<< "$stats"
+        END { printf "%d %d %d %d %d %d %d %d %d", nc, bc, no, bo, np, nf, nl, fo, mf }' "${tmp}.final")"
+    read -r n_col b_col n_cap b_cap n_old n_fail n_link fo mf <<< "$stats"
     rm -f "${tmp}.cand" "${tmp}.links" "${tmp}.odd" "${tmp}.null" "${tmp}.decided" "${tmp}.final"
 
     detail="${n_col} file(s) collected ($(ldir_human_size "${b_col}"))"
@@ -1143,13 +1331,13 @@ collect_log_group() {
     [[ ${n_link} -gt 0 ]] && detail="${detail}; ${n_link} symlink(s) not followed"
     if [[ ${n_fail} -gt 0 ]]; then
         status="copy_failed"
-        log_warn "[${group}] ${n_fail} log file(s) could not be copied (see ${where}/log_inventory.tsv, decision copy_failed)"
+        log_warn "[${group}] ${n_fail} log file(s) could not be copied$(_ldir_space_note "${dest_base}" "${mf}") (see ${where}/log_inventory.tsv, decision copy_failed)"
     elif [[ ${n_cap} -gt 0 && ${n_col} -eq 0 ]]; then
         status="newest_over_cap"
-        log_warn "[${group}] the newest file ($(ldir_human_size "${fo}")) is larger than the log size cap of ${cap_mb} MB: nothing of this group was collected; ${n_cap} file(s) ($(ldir_human_size "${b_cap}")) NOT collected (see ${where}/log_inventory.tsv, decision over_cap; raise the cap or use 0 for no cap)"
+        log_warn "[${group}] the newest file ($(ldir_human_size "${fo}")) is larger than the log size cap of ${cap_mb} MB (${cap_opt}): nothing of this group was collected; ${n_cap} file(s) ($(ldir_human_size "${b_cap}")) NOT collected (see ${where}/log_inventory.tsv, decision over_cap; raise ${cap_opt} or set it to 0 for no cap)"
     elif [[ ${n_cap} -gt 0 ]]; then
         status="capped"
-        log_warn "[${group}] log size cap of ${cap_mb} MB reached: ${n_cap} older file(s) ($(ldir_human_size "${b_cap}")) NOT collected (see ${where}/log_inventory.tsv, decision over_cap; raise the cap or use 0 for no cap)"
+        log_warn "[${group}] log size cap of ${cap_mb} MB reached: ${n_cap} older file(s) ($(ldir_human_size "${b_cap}")) NOT collected (see ${where}/log_inventory.tsv, decision over_cap; raise ${cap_opt} or set it to 0 for no cap)"
     elif [[ ${n_col} -gt 0 ]]; then
         status="collected"
     elif [[ ${n_old} -gt 0 ]]; then
@@ -1234,7 +1422,8 @@ copy_config_file() {
 #     相対名だけで扱う。途中のディレクトリをリンクに差し替えられても、固定した場所の外は読まない
 #   - コピーは cp -a（最後の要素がリンクに差し替えられても、たどらずリンクとして写す）。
 #     写した後に通常ファイルかを確かめ、違えば消して記録する
-#   - 二重の守り: 中身が秘密鍵のもの・名前が鍵の置き場のもの（ldir_is_secret_path）は書かない。
+#   - 二重の守り: 名前が鍵の置き場のもの（ldir_is_secret_path）は書かない。中身に秘密鍵の目印がある
+#     ものは、鍵の本体だけを伏せて残りを写す（ldir_mask_private_keys。NUL を含むものは書かない）。
 #     リンクをたどらない対策が将来壊れても、これで止まる
 #   - 別の持ち主のファイルへのハードリンク（fs.protected_hardlinks が無効なら作れる）は書かない
 #   - 1 ファイルのサイズの上限（LDIR_USER_FILE_MAX_MB）と、1 回の呼び出しの時間の上限
@@ -1317,7 +1506,66 @@ _ldir_note_link() {
         warn="is a symbolic link to ${resolved}, which the owner of ${base} cannot read (a trap for tools running as root)"
     fi
     _ldir_excluded "$report" symlink "${shown} -> ${target}" "${detail}; not followed"
-    [[ -n "$warn" ]] && log_warn "${LDIR_TAG}${shown} ${warn}; not followed (see $(_ldir_shown "$report"))"
+    if [[ -n "$warn" ]]; then
+        # 同じリンク（~/.config 等）を複数のモジュールが見る。WARN は最初の 1 回だけにする
+        # （記録は各モジュールの excluded_files.txt に残る）
+        if _ldir_first_report "link:${shown}"; then
+            log_warn "${LDIR_TAG}${shown} ${warn}; not followed (see $(_ldir_shown "$report"))"
+        else
+            log_debug "${LDIR_TAG}${shown} ${warn}; not followed (WARN already issued by an earlier module)"
+        fi
+    fi
+    return 0
+}
+
+# _ldir_first_report <キー>: この収集で初めてなら 0、既に報告済みなら 1。
+# モジュールは別々のプロセスなので、収集ディレクトリの metadata/.warned_once に覚える
+# （ldir-collect.sh がハッシュの前に消す）。収集ディレクトリの外で動いているときは常に 0。
+_ldir_first_report() {
+    local f key="${1//${LDIR_NL}/\\n}"
+    [[ -n "${OUTPUT_DIR:-}" && -d "${OUTPUT_DIR}/metadata" ]] || return 0
+    f="${OUTPUT_DIR}/metadata/.warned_once"
+    if [[ -f "$f" ]] && grep -qxF -- "$key" "$f" 2>/dev/null; then
+        return 1
+    fi
+    printf '%s\n' "$key" >> "$f" 2>/dev/null
+    return 0
+}
+
+# _ldir_space_note <出力先のディレクトリ> <必要なバイト数>
+# 出力先の空きがそのバイト数に足りなければ、WARN の文言に足す注記を出す（足りていれば何も出さない）。
+# コピーの失敗の原因が出力先の空きであることを、その場で分かるようにする（v0.4.1 の検証の指摘 7）。
+_ldir_space_note() {
+    local dir="$1" need="${2:-0}" free
+    have_cmd df || return 0
+    free="$(df -Pk -- "$dir" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+    case "$free" in ""|*[!0-9]*) return 0 ;; esac
+    case "$need" in ""|*[!0-9]*) return 0 ;; esac
+    (( free * 1024 < need )) || return 0
+    printf ': only %s free on the output device, the file needs %s' "$(ldir_human_size $(( free * 1024 )))" "$(ldir_human_size "$need")"
+}
+
+# ldir_normalize_names <ディレクトリ> <記録ファイル>
+# 名前に改行を含むファイル・ディレクトリを、改行を %0A と書いた名前に直す。BusyBox の sha256sum は
+# そういう名前を 1 行に書けず、ハッシュ一覧の検証がその 1 件で失敗する（v0.4.1 の検証の指摘 6）。
+# GNU の sha256sum は行頭に \ を付けて書くが、それは BusyBox で検証できない。どちらでも同じ一覧に
+# なるよう、収集物の中では改行の無い名前にする。直した数を LDIR_RENAMED に入れる。
+ldir_normalize_names() {
+    local root="${1%/}" record="$2" p d b nb rel
+    LDIR_RENAMED=0
+    while IFS= read -r -d '' p; do
+        d="${p%/*}"; b="${p##*/}"
+        nb="${b//${LDIR_NL}/%0A}"
+        while [[ -e "${d}/${nb}" || -L "${d}/${nb}" ]]; do nb="${nb}_"; done
+        mv -- "$p" "${d}/${nb}" 2>/dev/null || continue
+        if [[ ${LDIR_RENAMED} -eq 0 ]]; then
+            printf '# Names that contained a newline are stored with %%0A in its place. Columns: stored path, original path (newline written as \\n), tab-separated.\n' > "$record" 2>/dev/null
+        fi
+        LDIR_RENAMED=$((LDIR_RENAMED + 1))
+        rel="${p#"${root}"/}"
+        d="${rel%/*}"; [[ "$rel" == */* ]] || d=""
+        printf '%s\t%s\n' "${d:+${d//${LDIR_NL}/%0A}/}${nb}" "${rel//${LDIR_NL}/\\n}" >> "$record" 2>/dev/null
+    done < <(find "$root" -depth -name "*${LDIR_NL}*" -print0 2>/dev/null)
     return 0
 }
 
@@ -1349,7 +1597,7 @@ _ldir_nf_copy_here() {
     local dir="$1" report="$2" base="$3" buid="$4" deadline="$5" hl="$6" mode="$7" dstd="$8"
     shift 8
     local n i shown st sz nl uid found rc key dst lab capb=$(( ${LDIR_USER_FILE_MAX_MB:-0} * 1048576 ))
-    local n_cap=0 n_fail=0 single=0
+    local n_cap=0 n_fail=0 n_mask=0 single=0
     local -a names=() dsts=() cn=() cdst=() ok=() okd=() oks=() sl=() batchn=() batchs=()
     [[ "$mode" = single ]] && single=1
     while [[ $# -ge 2 ]]; do names+=("$1"); dsts+=("$2"); shift 2; done
@@ -1421,15 +1669,25 @@ _ldir_nf_copy_here() {
         elif [[ "${LDIR_NL}${found}${LDIR_NL}" == *"${LDIR_NL}./${n}${LDIR_NL}"* ]]; then
             key=1
         fi
-        if [[ ${key} -eq 1 ]]; then
-            _ldir_excluded "$report" secret "$shown" "private key content (SPECIFICATION 8.2)"
-            [[ ${single} -eq 1 ]] && log_warn "${LDIR_TAG}${shown} contains a private key; not copied (see $(_ldir_shown "$report"))"
-            continue
-        fi
         dst="${okd[$i]}"
         if [[ "$dst" == *"{label}"* ]]; then
             lab="$(ldir_item_label "$hl" "./${n}")"
             dst="${dst//\{label\}/${lab}}"
+        fi
+        if [[ ${key} -eq 1 || "${LDIR_USER_COPY_REDACT:-0}" = 1 ]]; then
+            # 鍵の目印があるファイル: 鍵の本体だけを伏せて写す。伏せる所が無ければ（目印の文字列が
+            # あるだけの履歴等）、下の通常のコピーでそのまま写す
+            ensure_dir "$(dirname -- "$dst")" || continue
+            _ldir_remaining_into "$deadline"
+            rc=0
+            _ldir_nf_copy_filtered "$n" "$shown" "$dst" "$report" "${LDIR_REM}" "${single}" "${LDIR_USER_COPY_REDACT:-0}" || rc=$?
+            if [[ ${rc} -eq 0 ]]; then
+                [[ ${LDIR_MASKED} -gt 0 ]] && n_mask=$((n_mask + 1))
+                continue
+            elif [[ ${rc} -ne 3 ]]; then
+                n_fail=$((n_fail + 1))
+                continue
+            fi
         fi
         if [[ ${single} -eq 1 ]]; then
             ensure_dir "$(dirname -- "$dst")" || continue
@@ -1458,6 +1716,75 @@ _ldir_nf_copy_here() {
     if [[ ${single} -eq 0 && $((n_cap + n_fail)) -gt 0 ]]; then
         log_warn "${LDIR_TAG}${dir}: ${n_cap} file(s) over the size cap and ${n_fail} file(s) not copied (see $(_ldir_shown "$report"))"
     fi
+    if [[ ${single} -eq 0 && ${n_mask} -gt 0 ]]; then
+        log_warn "${LDIR_TAG}${dir}: ${n_mask} file(s) hold private key material; it was replaced with a marker and the rest of each file was copied (see $(_ldir_shown "$report"), reason key_masked)"
+    fi
+    return 0
+}
+
+# 開いたものが、その場所にある通常ファイルそのものであることを確かめてから中身を出す（sh -c で動かす）。
+# 名前で読むと、確かめた後にリンクへ差し替えられたときに、リンクの先（読めないはずのファイル）を
+# 読んでしまう。先に開き、開いたもの（/dev/fd/9）と、その名前にいまあるもの（リンクをたどらずに見る）の
+# デバイス番号・inode・種別が同じことを見る。NUL を含むもの（バイナリ）は中身を出さない。
+# 終了コード: 5 = 開けない、6 = 通常ファイルでない・差し替えられた、7 = バイナリ
+# shellcheck disable=SC2016  # sh -c に渡すスクリプト
+LDIR_VERIFIED_CAT_SH='
+exec 9< "$1" || exit 5
+a="$(stat -c "%d:%i:%F" -- "$1" 2>/dev/null)" || exit 6
+b="$(stat -L -c "%d:%i:%F" /dev/fd/9 2>/dev/null)" || exit 6
+[ -n "$a" ] && [ "$a" = "$b" ] || exit 6
+case "$a" in *regular*file) ;; *) exit 6 ;; esac
+t="$(wc -c < /dev/fd/9)" || exit 5
+z="$(LC_ALL=C tr -d "\000" < /dev/fd/9 | wc -c)" || exit 5
+[ "$z" -lt "$t" ] && exit 7
+cat < /dev/fd/9'
+
+# _ldir_nf_copy_filtered <名前> <表示するパス> <コピー先> <記録> <残り秒数> <WARN(1|0)> <redact(0|1)>
+# cwd がそのディレクトリに固定された状態で呼ぶ。ファイルを、秘密鍵の本体を伏せて（redact=1 なら
+# その前に redact_config も通して）コピー先に書く。伏せた箇所の数を LDIR_MASKED に入れる。
+# 戻り値: 0 = 書いた、3 = 伏せる所が無い（redact=0 のとき。何も書いていないので、呼び出し側が通常の
+# コピーをする）、1 = 書かなかった（理由は記録済み）
+_ldir_nf_copy_filtered() {
+    local n="$1" shown="$2" dst="$3" report="$4" rem="$5" warn="$6" redact="$7" out st cnt
+    LDIR_MASKED=0
+    if [[ "$rem" = -1 ]]; then
+        _ldir_excluded "$report" timeout "$shown" "time limit reached before the copy (LDIR_USER_COPY_TIMEOUT=${LDIR_USER_COPY_TIMEOUT}s)"
+        return 1
+    fi
+    if [[ "$redact" = 1 ]]; then
+        out="$(run_limited "$rem" sh -c "${LDIR_VERIFIED_CAT_SH}" sh "./${n}" 2>/dev/null \
+            | { redact_config | ldir_mask_private_keys > "$dst"; } 2>&1; echo "status=${PIPESTATUS[0]}")"
+    else
+        out="$(run_limited "$rem" sh -c "${LDIR_VERIFIED_CAT_SH}" sh "./${n}" 2>/dev/null \
+            | { ldir_mask_private_keys > "$dst"; } 2>&1; echo "status=${PIPESTATUS[0]}")"
+    fi
+    st="${out##*status=}"
+    cnt="${out%%"${LDIR_NL}"*}"
+    if [[ "$st" != 0 || -z "$cnt" || "$cnt" == *[!0-9]* ]]; then
+        rm -f -- "$dst"
+        case "$st" in
+            7)  _ldir_excluded "$report" secret "$shown" "binary file that $([[ "$redact" = 1 ]] && echo "cannot be masked" || echo "matches a private-key marker"); not copied (SPECIFICATION 8.2)"
+                [[ "$warn" = 1 ]] && log_warn "${LDIR_TAG}${shown} is a binary file that $([[ "$redact" = 1 ]] && echo "cannot be masked" || echo "matches a private-key marker"); not copied (see $(_ldir_shown "$report"))" ;;
+            6)  _ldir_excluded "$report" changed_during_copy "$shown" "was replaced while being read; nothing copied"
+                log_warn "${LDIR_TAG}${shown} was replaced while being read; nothing copied (see $(_ldir_shown "$report"))" ;;
+            124|137|143)
+                _ldir_excluded "$report" timeout "$shown" "reading stopped at the time limit (LDIR_USER_COPY_TIMEOUT=${LDIR_USER_COPY_TIMEOUT}s); nothing kept"
+                [[ "$warn" = 1 ]] && log_warn "${LDIR_TAG}reading ${shown} stopped at the time limit of ${LDIR_USER_COPY_TIMEOUT}s; not copied (see $(_ldir_shown "$report"))" ;;
+            *)  _ldir_excluded "$report" copy_failed "$shown" "could not be read or masked (status ${st:-?})$(_ldir_space_note "$(dirname -- "$dst")" "$(stat -c %s -- "./${n}" 2>/dev/null)")"
+                [[ "$warn" = 1 ]] && log_warn "Failed to copy: ${shown}" ;;
+        esac
+        return 1
+    fi
+    if [[ "$cnt" = 0 && "$redact" != 1 ]]; then
+        rm -f -- "$dst"
+        return 3
+    fi
+    touch -r "./${n}" -- "$dst" 2>/dev/null
+    LDIR_MASKED=${cnt}
+    if [[ ${cnt} -gt 0 ]]; then
+        _ldir_excluded "$report" key_masked "$shown" "private key material in ${cnt} place(s) was replaced with <redacted: ...>; the rest of the file was copied"
+        [[ "$warn" = 1 ]] && log_warn "${LDIR_TAG}${shown} holds private key material: ${cnt} line(s) were replaced with a marker and the rest of the file was copied (see $(_ldir_shown "$report"))"
+    fi
     return 0
 }
 
@@ -1485,8 +1812,9 @@ _ldir_nf_verify() {
         return 1
     fi
     if [[ ! -f "$dst" ]]; then
-        _ldir_excluded "$report" copy_failed "$shown" "cp exit ${rc}"
-        [[ "$warn" = 1 ]] && log_warn "Failed to copy: ${shown}"
+        ds="$(_ldir_space_note "$(dirname -- "$dst")" "$size")"
+        _ldir_excluded "$report" copy_failed "$shown" "cp exit ${rc}${ds}"
+        [[ "$warn" = 1 ]] && log_warn "Failed to copy: ${shown}${ds}"
         return 1
     fi
     return 0

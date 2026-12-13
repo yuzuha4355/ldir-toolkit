@@ -1,6 +1,6 @@
 # LDIR-Toolkit 収集手順書
 
-対象バージョン: 0.4.1
+対象バージョン: 0.4.2
 
 インシデント対応の初動で、対象ホストから収集を行い、収集物を引き渡すまでの手順です。
 ツールの仕様は [SPECIFICATION.md](SPECIFICATION.md) を参照してください。
@@ -63,11 +63,11 @@
 調査用の端末で行います。
 
 ```bash
-sha256sum -c ldir-toolkit-v0.4.1.tar.gz.sha256
+sha256sum -c ldir-toolkit-v0.4.2.tar.gz.sha256
 ```
 
 ```bash
-tar -xzf ldir-toolkit-v0.4.1.tar.gz
+tar -xzf ldir-toolkit-v0.4.2.tar.gz
 ```
 
 リポジトリから配布物を作る場合:
@@ -105,13 +105,13 @@ sudo mount /dev/sdX1 /mnt/ldir
 **転送する場合**
 
 ```bash
-scp ldir-toolkit-v0.4.1.tar.gz <ユーザー>@<対象ホスト>:/tmp/
+scp ldir-toolkit-v0.4.2.tar.gz <ユーザー>@<対象ホスト>:/tmp/
 ```
 
 対象ホスト上で展開します。
 
 ```bash
-cd /tmp && tar -xzf ldir-toolkit-v0.4.1.tar.gz
+cd /tmp && tar -xzf ldir-toolkit-v0.4.2.tar.gz
 ```
 
 SSH でログインすること自体が、認証ログとログイン履歴に記録されます。ログイン時刻を控えておきます。
@@ -130,7 +130,7 @@ fast で数百 MB、full で数 GB を見込みます。
 ### 3.1 実行（fast・アーカイブ付き）
 
 ```bash
-cd /mnt/ldir/ldir-toolkit-v0.4.1
+cd /mnt/ldir/ldir-toolkit-v0.4.2
 ```
 
 ```bash
@@ -254,10 +254,16 @@ sha256sum -c metadata/file_hashes.txt | grep -v ': OK$'
 秘密鍵が収集物に入っていないことも、収集ディレクトリ**全体**を対象に確かめます（特定のディレクトリに絞ると、漏れた先を見逃します）。
 
 ```bash
-grep -rlE 'PRIVATE KEY( BLOCK)?-----' .
+grep -rhE -A3 -- '-----BEGIN [A-Z0-9 ]*PRIVATE KEY' . | grep -E '^[[:space:]]*[A-Za-z0-9+/=]{40,}[[:space:]]*$'
 ```
 
-何も表示されなければ正常です。表示された場合は、そのファイル名を記録し、受け渡しの前に扱いを決めてください（収集物は変更せず、渡す範囲から外す等）。
+何も表示されなければ正常です（鍵の目印の行の後に、鍵の本体の形をした行が無い）。表示された場合は、次のコマンドでファイル名を調べて記録し、受け渡しの前に扱いを決めてください（収集物は変更せず、渡す範囲から外す等）。
+
+```bash
+grep -rlE 'PRIVATE KEY( BLOCK)?-----|PuTTY-User-Key-File' .
+```
+
+こちらは、鍵の目印の文字列を含むファイルの一覧です。0.4.2 からは、表示されても異常とは限りません。鍵を探すコマンド（`grep -r "-----BEGIN RSA PRIVATE KEY-----" /home` 等）を打った履歴は、調査に必要なのでそのまま収集します。履歴や設定ファイルの中に鍵の本体があった場合は、本体だけを `<redacted: N line(s) of private key material>` に置き換えて収集し、各モジュールの `excluded_files.txt` に理由 `key_masked` で記録します（WARN も出ます）。どちらも、それ自体が見るべき所見です。
 
 ## 5. うまくいかないとき
 
@@ -330,7 +336,7 @@ gpg --symmetric --cipher-algo AES256 <ホスト名>_<日時>.tar.gz
 対象ホストのディスクにツールや収集物を置いた場合は、持ち出しと検証が済んでから削除します。
 
 ```bash
-sudo rm -rf /tmp/ldir_output /tmp/ldir-toolkit-v0.4.1 /tmp/ldir-toolkit-v0.4.1.tar.gz
+sudo rm -rf /tmp/ldir_output /tmp/ldir-toolkit-v0.4.2 /tmp/ldir-toolkit-v0.4.2.tar.gz
 ```
 
 削除したパスと時刻を記録します。作業終了時刻を記録し、記録を締めます。
@@ -342,7 +348,7 @@ sudo rm -rf /tmp/ldir_output /tmp/ldir-toolkit-v0.4.1 /tmp/ldir-toolkit-v0.4.1.t
 | 見るもの | ファイル | 着眼点 |
 |---|---|---|
 | 所見の有無 | `metadata/modules/*.log` の WARN | `ld.so.preload`、モジュール一覧の食い違い、管理外の QEMU、`/dev/null` へのリンク、ユーザーが読めないファイルへのリンク |
-| ホームの罠と取らなかったもの | `execution/` `config/` `persistence/` 等の `excluded_files.txt` | リンク（リンク先と種別）、FIFO・デバイス、他人のファイルへのハードリンク、上限超え、秘密鍵。ホームの中のリンクはたどらない |
+| ホームの罠と取らなかったもの | `execution/` `config/` `persistence/` 等の `excluded_files.txt` | リンク（リンク先と種別）、FIFO・デバイス、他人のファイルへのハードリンク、上限超え、秘密鍵。ホームの中のリンクはたどらない。理由 `key_masked` は、履歴や設定の中にあった秘密鍵の本体を伏せて収集したもの（誰かが鍵を書き出した・貼り付けた痕跡） |
 | ログの取れ具合 | `logs/log_summary.txt` | `newest_over_cap`（何も取っていない）、`capped`（一部を取っていない）、`none_in_period`（ログはあるが期間内の更新が無い。ログが止められていないか） |
 | 実行ファイルが消されたプロセス | `execution/proc_details/*/exe.txt` | 末尾が `(deleted)` |
 | 一時領域から動くプロセス | `execution/proc_details/*/exe.txt` `cwd.txt` | `/tmp` `/dev/shm` `/var/tmp` |

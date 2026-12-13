@@ -66,6 +66,8 @@ if [[ -d /home && ! -e "${TRAP_HOME}" && ! -e "${TRAP_KEY}" && ! -e "${TRAP_SECR
     ln -s "${TRAP_KEY}" "${TRAP_HOME}/.config/autostart/evil.desktop"
     ln -s /root "${TRAP_HOME}/.local"
     echo "echo ldir-smoke-ok" > "${TRAP_HOME}/.ash_history"
+    # 鍵を探すコマンドを打った履歴（目印の文字列があるだけ。0.4.1 はファイルごと取らなかった）
+    echo 'grep -rl -- "-----BEGIN RSA PRIVATE KEY-----" /home' >> "${TRAP_HOME}/.ash_history"
     chown -R -h 4321:4321 "${TRAP_HOME}"
     # 別の持ち主のファイルへのハードリンク（chown の後に作る。同じファイルシステムのときだけ）
     ln "${TRAP_SECRET}" "${TRAP_HOME}/.viminfo" 2>/dev/null || true
@@ -186,8 +188,10 @@ nested="$(find "${D}" -type d | awk -F/ 'NF>1 && $NF==$(NF-1)' | head -5)"
 check "no doubled directories (x/x)" test -z "${nested}"
 check_not "no SSH host private keys" bash -c "find '${D}' -name 'ssh_host_*_key' | grep -q ."
 # 収集物全体を見る（特定のディレクトリに絞ると、漏れた先を見逃す。検証レポートの指摘 14）
-check_not "no private key content anywhere in the collection" grep -rlE -- 'PRIVATE KEY( BLOCK)?-----' "${D}"
-check_not "no private key content anywhere in the second collection" grep -rlE -- 'PRIVATE KEY( BLOCK)?-----' "${B}"
+# 鍵の目印の文字列だけなら収集物にあってよい（鍵を探した履歴等。0.4.2）。見るのは鍵の本体の形をした行
+key_material() { grep -rhE -A3 -- '-----BEGIN [A-Z0-9 ]*PRIVATE KEY' "$1" 2>/dev/null | grep -Eq '^[[:space:]]*[A-Za-z0-9+/=]{40,}[[:space:]]*$'; }
+check_not "no private key material anywhere in the collection" key_material "${D}"
+check_not "no private key material anywhere in the second collection" key_material "${B}"
 check "output is not world/group readable" test "$(stat -c '%a' "${D}")" = "700"
 check_not "stderr has no shell errors" grep -Eq 'unbound variable|syntax error|command not found|No such file or directory' "${WORK}/stderr.txt"
 
@@ -198,6 +202,7 @@ if [[ ${PLANTED_TRAP} -eq 1 ]]; then
     check_not "the key behind a link is nowhere in the collection" grep -rqF "${KEY_CANARY}" "${D}"
     check_not "a root-only file behind a link or a hard link is nowhere in the collection" grep -rqF "${SECRET_CANARY}" "${D}"
     check "the user's ordinary history file is collected" grep -qx "echo ldir-smoke-ok" "${D}/execution/user_history/${TL}/.ash_history"
+    check "a history that only mentions a key marker is collected whole" grep -qF -- '-----BEGIN RSA PRIVATE KEY-----' "${D}/execution/user_history/${TL}/.ash_history"
     check "the links are recorded with their targets" grep -qF "${TRAP_HOME}/.bash_history -> ${TRAP_SECRET}" "${D}/execution/excluded_files.txt"
     check "a history file linked to /dev/null is a WARN" grep -q "^\[WARN\].*${TRAP_HOME}/\.zsh_history.*/dev/null" "${E15}"
     check "a link to a file the user cannot read is a WARN" grep -q "^\[WARN\].*${TRAP_HOME}/\.bash_history.*cannot read" "${E15}"
