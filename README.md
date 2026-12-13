@@ -2,7 +2,7 @@
 
 Linux forensic data collection tool for incident response.
 
-[![Version](https://img.shields.io/badge/version-0.4.1-blue.svg)](https://github.com/yuzuha4355/ldir-toolkit/releases)
+[![Version](https://img.shields.io/badge/version-0.4.2-blue.svg)](https://github.com/yuzuha4355/ldir-toolkit/releases)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)]()
 
@@ -159,6 +159,16 @@ Per-user artifacts are collected for every home directory in the user database (
 With `--archive`, `[hostname]_[timestamp].tar.gz` and a `.sha256` file are written next to the directory.
 
 ---
+
+## What's New (v0.4.2)
+
+Fixes from an independent review of v0.4.1.
+
+- A history or shell init file that merely contains a private-key marker (for example the attacker's own `grep -r "-----BEGIN RSA PRIVATE KEY-----" /home`) is collected again. v0.4.1 left the whole file out. Only actual key material is replaced with a marker; the rest of the file is kept
+- System-side symbolic links are followed only when every link on the way is in a location that root alone can change. In v0.4.1 a root-made link into a user-writable directory could be extended by that user to a root-only file
+- Log directories moved behind a link (`/var/log/mysql -> /data/log/mysql`) are collected on Ubuntu too; a directory link that is not followed is now a WARN
+- Browser profiles installed as snap or Flatpak (Firefox on Ubuntu 22.04 and later) are collected in full mode
+- Per-user `VirtualBox.xml` is masked again; names containing a newline no longer break hash verification on BusyBox
 
 ## What's New (v0.4.1)
 
@@ -322,5 +332,5 @@ sudo make smoke   # real collection + integrity checks; run in a container or te
 
 ---
 
-**Version**: 0.4.1  
+**Version**: 0.4.2  
 **Maintainer**: [@yuzuha4355](https://github.com/yuzuha4355)
