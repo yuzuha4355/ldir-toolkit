@@ -546,13 +546,15 @@ fi
 # ユーザーごとの VM 登録（VirtualBox の VM はユーザーごと。root の VBoxManage からは見えない）
 if [[ -z "${R}" ]]; then
     # ホームの中はリンクをたどらずに写す（v0.4.0 の copy_config_file はリンクをたどり、
-    # ~/.VirtualBox/VirtualBox.xml -> /root/... で読めないはずのファイルを写せた）
+    # ~/.VirtualBox/VirtualBox.xml -> /root/... で読めないはずのファイルを写せた）。
+    # 秘匿値は伏せて書く（LDIR_USER_COPY_REDACT=1。v0.4.1 はそのまま写していて、password="..." や
+    # ExtraDataItem のパスワードが平文で残った。第三者検証の指摘 5）
     while IFS=$'\t' read -r username user_home _; do
         [[ -n "$user_home" ]] || continue
         for x in .config/VirtualBox/VirtualBox.xml .VirtualBox/VirtualBox.xml; do
             [[ -e "${user_home%/}/${x}" || -L "${user_home%/}/${x}" ]] && HOST_FOUND=1
         done
-        ldir_copy_user_files "$user_home" "$username" "${EXCLUDED}" \
+        LDIR_USER_COPY_REDACT=1 ldir_copy_user_files "$user_home" "$username" "${EXCLUDED}" \
             .config/VirtualBox/VirtualBox.xml "${VB_DIR}/user_{label}/VirtualBox.xml" \
             .VirtualBox/VirtualBox.xml "${VB_DIR}/user_{label}/legacy_VirtualBox.xml"
         if [[ -d "${user_home}/VirtualBox VMs" && ! -L "${user_home}/VirtualBox VMs" ]]; then

@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-13
+
+Fixes from an independent review of v0.4.1 (17 test environments; all 14 findings against 0.4.0 were confirmed fixed).
+
+### Security
+- **System-side symbolic links: every link on the way is checked.** 0.4.1 checked the location of the first link and the final target only. When root had placed a link into a directory a user can write (`/etc/hosts.allow -> /home/bob/hosts.allow`), that user could add a second link there (`-> /root/app_secret.conf`) and the collector copied the root-only file as `network/hosts.allow`. The path is now walked component by component; each symbolic link met on the way must be in a directory that root alone can change, and the walk must end at the path that is read. `_symlinks.txt` also records the file that was actually read
+- Per-user `VirtualBox.xml` is written through the masking filter again. 0.4.1 switched it to the no-follow copy and thereby copied it unmasked (`password="..."`, `ExtraDataItem` passwords)
+
+### Changed
+- **A private-key marker no longer keeps a whole file out of the collection.** In 0.4.1 every file copied from a home directory was left out if it contained the string `-----BEGIN ... PRIVATE KEY-----` anywhere. A `.bash_history` with `grep -rl -- "-----BEGIN RSA PRIVATE KEY-----" /home` in it — what an attacker looking for keys types — was not collected, and one such line was enough to keep a history or `.bashrc` out. Now only key material is masked: base64 lines after a BEGIN line (the first at least 40 characters), the part between BEGIN and END when a key is written on one line, and the private lines of a PuTTY key. They are replaced by `<redacted: N line(s) of private key material>`; the rest of the file is copied, the file is listed in `excluded_files.txt` with the reason `key_masked`, and a WARN is raised. A file that only mentions the marker is copied byte for byte. A binary file with a marker is still not copied. **`grep -rlE 'PRIVATE KEY( BLOCK)?-----' <collection>` can therefore list files now**; the check for key material is in PROCEDURE.md 4.4
+- **Log directories behind a link are collected on Ubuntu**, and a directory link that is not followed is a WARN. `/var/log/mysql -> /data/log/mysql` was never followed where `/var/log` is group-writable (Ubuntu: `root:syslog 775`), and nowhere when the target directory belonged to the service account, with no WARN. Such a link is now followed when it is owned by root, its directory is root-owned and not writable by others, the directories above the target are root-only, and every further link on the way is in a root-only location. The target directory itself may belong to a service account; its files are copied from a pinned directory without following links, as for a real `/var/log/mysql`
+- Browser profiles are also looked for in the snap and Flatpak locations: `~/snap/firefox/common/.mozilla/firefox`, `~/snap/chromium/common/chromium`, `~/.var/app/<app id>/...` (Firefox, Chrome, Chromium, Brave, Edge). Output directories carry the location (`firefox-snap_<user>_<profile>`). On Ubuntu 22.04 and later Firefox is a snap, so its history was not collected even in full mode. Firefox profiles are recognised by their content (`places.sqlite`, `cookies.sqlite` or `prefs.js`), not by the name `*.default*`
+- Names that contain a newline are stored with `%0A` in its place, and listed in `metadata/renamed_files.txt`. BusyBox `sha256sum` cannot write such a name on one line, so on Alpine `sha256sum -c` failed for that entry
+- A symbolic link that several modules look at (`~/.config`) raises one WARN, not one per module. Each module still lists it in its `excluded_files.txt`
+
+### Fixed
+- A copy that failed because the output device was short of space says so: `only 56.5 MB free on the output device, the file needs 66.8 MB` in the WARN and in `excluded_files.txt`. The run still ends with status 0 when the space comes back after the partial file is removed (SPECIFICATION 10)
+- The note in a truncated journal export named `--log-max-mb` even when the entry limit came from `LDIR_JOURNAL_TEXT_MAX_LINES`
+- The WARN for a binary journal over its cap names `--journal-max-mb` (it said "raise the cap")
+
+### Known limitations
+- The hard-link check relies on the link count. Overlay filesystems (a container's root) can report 1 for a hard-linked file; the check does not work there (SPECIFICATION 10)
+
 ## [0.4.1] - 2026-11-16
 
 Fixes from an independent review of v0.4.0 (17 test environments). **Security fix: update from 0.4.0.**

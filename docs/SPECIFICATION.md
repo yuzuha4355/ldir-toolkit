@@ -1,6 +1,6 @@
 # LDIR-Toolkit 仕様書
 
-対象バージョン: 0.4.1
+対象バージョン: 0.4.2
 
 この文書は、収集ツール `ldir-collect.sh` が「何を・どの順で・どこへ」出力するかを定めます。
 実施の手順は [PROCEDURE.md](PROCEDURE.md) を参照してください。
@@ -150,9 +150,18 @@ journal のテキスト出力で新しい側を残す方法: `journalctl --since
 上限を群ごとにした理由: 全体で 1 つの上限にすると、量が多く調査上の優先度が低い群（Web サーバーのアクセスログ等）が上限を使い切り、認証ログが取れなくなります。新しい順に並べることが意味を持つのも、同じ種類のログの中だけです。同じ理由で、Web と DB は製品ごとの群にしています（同じ群だと、apache の大きな現行ログ 1 つのために、nginx の小さなログまで取れなかった）。
 fast モードでのログの合計は、最大で「(群の数 + journal / `ausearch` のテキスト出力の数) × 上限 + 2 × journal の上限」です（60_logs は journal 以外に 20 群と 9 出力。実際には大半は小さいか存在しません）。
 
-**シンボリックリンク**: ログの群の中のリンクはたどらず、`symlink_not_followed` として記録します。`/dev/null` へのリンク（ログを捨てている）は所見として WARN を出します。パターンに一致したディレクトリ自体がリンクの場合（`/var/log/mysql -> ...`）は、リンクとその上のディレクトリが root しか変えられない場合だけたどります（Ubuntu の `/var/log` は syslog グループが書けるので、たどらない）。
+**シンボリックリンク**: ログの群の中のリンクはたどらず、`symlink_not_followed` として記録します。`/dev/null` へのリンク（ログを捨てている）は所見として WARN を出します。
+
+**ログの置き場を別の場所へ移している場合**（`/var/log/mysql -> /data/log/mysql` のように、パターンに一致したディレクトリ自体がリンク）は、リンクの行き先を root 以外が変えられないときにたどり、その先のログを同じ規則（期間・上限）で取ります（0.4.2）。確かめるのは次の点です。
+
+- リンクが root の持ち物で、リンクのあるディレクトリが root の持ち物で other が書けないこと。グループが書けるのは構いません（Ubuntu の `/var/log` は `root:syslog 775`。グループの者は root の持ち物のリンクを作れない）。そのディレクトリより上は root しか書けないこと
+- 行き先のディレクトリより上が root しか書けないこと。行き先のディレクトリ自身はサービスの持ち物で構いません（`/var/log/mysql` が実ディレクトリのときと同じ。中は場所を固定し、リンクをたどらずに写す）
+- 行き先までの途中にさらにリンクがあるときは、その 1 つ 1 つが root しか書けない場所にあること
+
+満たさないリンクはたどらず、**WARN を出します**（その先のログが丸ごと取れていないため。文言にリンク先のパスが入るので、必要なら別に取る）。0.4.1 は、Ubuntu ではこの形のリンクを一切たどらず、WARN も出しませんでした（第三者検証の指摘 3）。
+
 コピーは、ディレクトリごとに cwd をそのディレクトリに固定して（調べたときと同じ実際の場所かを確かめて）`cp -a` で行います。サービスのユーザーが書けるログのディレクトリ（`/var/log/mysql`、`/var/lib/pgsql` 等）で、調べた後にファイルやディレクトリをリンクに差し替えられても、リンクの先は読みません。写した後に通常ファイルでないもの、時間切れや満杯で途中までのものは消して `copy_failed` にします。
-**名前に改行・タブを含むファイル**も取ります。`log_inventory.tsv` では `\n` `\t` と書きます（コピー先の名前は元のまま）。
+**名前に改行・タブを含むファイル**も取ります。`log_inventory.tsv` では `\n` `\t` と書きます。名前に改行を含むものは、収集物の中では改行を `%0A` と書いた名前で置きます（6.4 節。タブを含む名前は元のまま）。
 
 **群ごとの結果の読み方**（`log_summary.txt`）
 
@@ -163,7 +172,7 @@ fast モードでのログの合計は、最大で「(群の数 + journal / `aus
 | `newest_over_cap` | 最新のファイル 1 つが上限を超えた。**この群は何も取っていない**（WARN） |
 | `none_in_period` | その種類のログはあるが、期間内に更新されたものが無い |
 | `not_present` | その種類のログ自体がこのホストに無い |
-| `symlink_only` | シンボリックリンクだけがあった（たどらない。例: `/dev/stdout` へのリンク） |
+| `symlink_only` | シンボリックリンクだけがあった（たどらない。例: `/dev/stdout` へのリンク）。たどらなかったのがディレクトリへのリンクなら WARN |
 | `copy_failed` | 選んだファイルの一部をコピーできなかった（WARN） |
 
 ## 5. 処理の流れ
@@ -222,6 +231,7 @@ fast モードでのログの合計は、最大で「(群の数 + journal / `aus
 │       ├── manifest.txt                  環境の要約とモジュールごとの結果
 │       ├── collection.log                実行ログ
 │       ├── modules/<モジュール名>.log     モジュール別ログ
+│       ├── renamed_files.txt             名前の改行を %0A に直したものの一覧（該当があるときだけ）
 │       └── file_hashes.txt               全ファイルの SHA256
 ├── <ホスト名>_<YYYYMMDD_HHMMSS>.tar.gz     --archive 指定時
 └── <ホスト名>_<YYYYMMDD_HHMMSS>.tar.gz.sha256
@@ -233,8 +243,9 @@ fast モードでのログの合計は、最大で「(群の数 + journal / `aus
 
 | ファイル | 意味 |
 |---|---|
-| `_symlinks.txt` | システム側（`/etc` 等）で、コピーしようとしたものがシンボリックリンクだった場合の記録。root しか変えられないリンクだけをたどり、リンク先の内容をコピーした旨を書く。それ以外は「たどらなかった」理由（root 以外が変えられる場所、`/dev/null`、宙に浮いたリンク、秘密鍵、FIFO 等）。例: `/etc/resolv.conf -> ../run/systemd/resolve/stub-resolv.conf: copied the target's content as resolv.conf` |
-| `excluded_files.txt` | **コピーしなかった**ものの一覧（1 行 1 件、タブ区切りで「理由・パス・詳細」）。理由は `secret`（秘密鍵・認証情報）、`symlink`（たどらなかったリンク。詳細にリンク先の種別: regular file / directory / character device / fifo / missing 等）、`not_regular`（FIFO・デバイス・ソケット）、`over_size_cap`、`hardlink_other_owner`、`timeout`、`changed_during_copy`、`copy_failed`。ユーザーのホーム等から取らなかったものもここに入る（8.2 節） |
+| `_symlinks.txt` | システム側（`/etc` 等）で、コピーしようとしたものがシンボリックリンクだった場合の記録。行き先を root しか変えられないリンクだけをたどり（リンクの先がさらにリンクなら、その 1 つ 1 つを確かめる）、リンク先の内容をコピーした旨を、実際に読んだパスとともに書く。それ以外は「たどらなかった」理由（root 以外が変えられる場所、`/dev/null`、宙に浮いたリンク、秘密鍵、FIFO 等）。例: `/etc/resolv.conf -> ../run/systemd/resolve/stub-resolv.conf: copied the target's content (/run/systemd/resolve/stub-resolv.conf) as resolv.conf` |
+| `excluded_files.txt` | **コピーしなかった**ものの一覧（1 行 1 件、タブ区切りで「理由・パス・詳細」）。理由は `secret`（秘密鍵・認証情報）、`symlink`（たどらなかったリンク。詳細にリンク先の種別: regular file / directory / character device / fifo / missing 等）、`not_regular`（FIFO・デバイス・ソケット）、`over_size_cap`、`hardlink_other_owner`、`timeout`、`changed_during_copy`、`copy_failed`。ユーザーのホーム等から取らなかったものもここに入る（8.2 節）。理由 `key_masked` だけは「コピーしたが、中の秘密鍵の本体を伏せた」ものの記録（8.2 節） |
+| `metadata/renamed_files.txt` | 名前に改行を含んでいたため、改行を `%0A` と書いた名前で置いたものの一覧（置いた名前と、元の名前）。該当が無ければ作らない（6.4 節） |
 | `log_summary.txt` `log_inventory.tsv` | ログ群ごとの結果と、ファイルごとの判定（4.1 節） |
 | `# PARTIAL RESULT` で始まる行 | 時間や容量の上限で打ち切られた出力。短い・空の内容を「該当なし」と読まないこと |
 
@@ -288,7 +299,9 @@ Virtualization: kvm (systemd-detect-virt)
 - libvirt にも Proxmox VE にも管理されていない QEMU のプロセスが動いている（管理ツールの外で手動で起動された VM）
 - 履歴・ログ・設定が `/dev/null` へのシンボリックリンクになっている（書いたものが捨てられる。痕跡消しの定番の `~/.bash_history -> /dev/null` を含む）
 - ユーザーのホームに、そのユーザーが読めないファイルへのリンク、FIFO・デバイス・ソケットへのリンク、別の持ち主のファイルへのハードリンクがある（root で動く収集ツールへの罠。中身は読んでいない）
-- ホームから 1 つずつ取るファイル（履歴、SSH の設定等）が、FIFO 等の通常ファイルでないもの・上限超え・秘密鍵を含むもので、コピーしなかった
+- ホームから 1 つずつ取るファイル（履歴、SSH の設定等）が、FIFO 等の通常ファイルでないもの・上限超えで、コピーしなかった。または、中に秘密鍵の本体があり、そこだけ伏せてコピーした
+- ログの置き場へのリンク（`/var/log/mysql -> ...`）を、行き先を root 以外が変えられるためにたどらなかった（その先のログは取れていない）
+- ログのコピーが失敗した（出力先の空きが足りなかった場合は、空きと必要な大きさが文言に入る）
 - 出力先が満杯になり、以降のモジュールを動かさなかった（ERROR として出る。3.2 節）
 
 コンテナ内では、カーネルやファイアウォールの状態を読むコマンド（`dmesg` `iptables` `nft` `bpftool` 等）の失敗は WARN ではなく DEBUG にします（権限が無いのが普通のため）。出力ファイルには失敗の理由を残します。
@@ -299,6 +312,7 @@ Virtualization: kvm (systemd-detect-virt)
 - 対象は `file_hashes.txt` 自身を除く全**通常ファイル**（`find -type f`）
 - 収集ディレクトリを別のホスト・別のパスへ移しても検証できる
 - ディレクトリごとのコピー（`persistence/systemd_system/` の `*.wants/` 等）に含まれるシンボリックリンクは、リンクのまま写るので一覧の対象外。リンクも含めた全体は、アーカイブ（`--archive`）の `.sha256` で守られる
+- **名前に改行を含むファイル・ディレクトリ**は、ハッシュ一覧を作る前に、改行を `%0A` と書いた名前に直す（0.4.2）。BusyBox の `sha256sum`（Alpine 等）はそういう名前を 1 行に書けず、0.4.1 では検証がその 1 件で失敗した（第三者検証の指摘 6）。直したものは `metadata/renamed_files.txt` に、置いた名前と元の名前（改行を `\n` と書く）の対で残す
 - ハッシュは**収集物**のハッシュで、原本との一致を示すものではない。特に、秘匿値を伏せて書いた写し（8.1 節）は、伏せる値が無くても awk を通すため、末尾に改行が無いファイルには改行が 1 つ足され、原本とバイト単位では一致しない
 
 ```bash
@@ -323,7 +337,8 @@ sha256sum -c metadata/file_hashes.txt | grep -v ': OK$'    # 不一致だけ表�
 - ホームより下では、途中のディレクトリを含めてリンクをたどらない。リンクであること、リンク先、リンク先の種別を各モジュールの `excluded_files.txt` に記録するだけ（`~/.config -> /root` なら、その下は見ない）
 - 通常ファイルだけをコピーする。FIFO・デバイス・ソケットは開かない
 - 読むディレクトリに cwd を固定し（`cd -P` の後、`pwd -P` が調べた場所と同じかを確かめる）、相対名で `cp -a` する。調べた後にリンクへ差し替えられても、リンクの先は読まない。写した後に通常ファイルかを確かめ、違えば消して記録する
-- 中身が秘密鍵のもの、名前が鍵の置き場のもの（8.2 節）は書かない（リンクをたどらない対策と二重にしている）
+- 名前が鍵の置き場のもの（8.2 節）は書かない。中身に秘密鍵の目印（`-----BEGIN ... PRIVATE KEY-----` 等）があるものは、**鍵の本体だけを伏せて、残りを写す**（0.4.2。8.2 節）。目印の文字列があるだけで鍵の本体が無いもの（鍵を探す `grep` を打った履歴等）は、そのまま写す。リンクをたどらない対策と二重にしている
+- 同じリンク（`~/.config` 等）を複数のモジュールが見ても、WARN は最初の 1 回だけ（記録は各モジュールの `excluded_files.txt` に残る）
 - 別の持ち主のファイルへのハードリンク（`fs.protected_hardlinks` が無効なら一般ユーザーが作れる）は書かない
 - 1 ファイル `LDIR_USER_FILE_MAX_MB`（既定 100 MB）を超えるものは書かない。1 回のコピーに `LDIR_USER_COPY_TIMEOUT`（fast 60 秒、full 600 秒）の時間の上限
 - `/dev/null` へのリンク、ホームの持ち主が読めないファイルへのリンク、FIFO・デバイスへのリンク、別の持ち主のファイルへのハードリンクは、所見として WARN（6.3 節）
@@ -427,7 +442,7 @@ LXC / LXD / Incus / Proxmox VE のコンテナは `virtualization/` が扱いま
 | `host/proxmox/` | `pveversion -v`、`qm list`、`pct list`、`pvesm status`、`pvecm status`、`/etc/pve` の写し（VM・コンテナの定義、スナップショット、ストレージ・ユーザー・ファイアウォールの設定）、`image_and_backup_files.txt`、`tasks/`（タスクログ）、`pveproxy/`（Web UI / API のアクセスログ） |
 | `host/lxc/` | `lxc-ls --fancy`、`/etc/lxc` の写し、コンテナごとの `config`、`/var/lib/lxc` の一覧 |
 | `host/lxd/` `host/incus/` | API（UNIX ソケット）から直接読んだ JSON: サーバー情報、インスタンス（全プロジェクト）、プロファイル、ネットワーク、ストレージプール、**信頼されたクライアント証明書**、プロジェクト。ログ（4.1 節） |
-| `host/virtualbox/` | `VBoxManage list vms` / `runningvms`、VM ごとの `showvminfo`。ユーザーごとの VM 登録（`VirtualBox.xml`）と `VirtualBox VMs` の一覧 |
+| `host/virtualbox/` | `VBoxManage list vms` / `runningvms`、VM ごとの `showvminfo`。ユーザーごとの VM 登録（`VirtualBox.xml`。秘匿値は伏せる。8.1 節）と `VirtualBox VMs` の一覧 |
 | `host/xen/` | dom0 の場合のみ: `xl info` `xl list` `xl list -l`、`/etc/xen` の写し、ログ |
 | `no_hypervisor_detected.txt` | ホスト側で何も見つからなかった場合のみ。調べた対象の一覧 |
 | `scan_incomplete.txt` | VM ごとの問い合わせが時間の上限（`LDIR_VIRT_BUDGET`）で打ち切られた場合のみ |
@@ -528,6 +543,8 @@ journal のテキスト出力（4.1 節の期間と件数の上限）:
 ### 7.11 `web/` `custom_environment/` `cloud_metadata/`
 
 - `web/`: Firefox / Chrome / Chromium / Brave / Edge / Opera の履歴・Cookie・ログインデータ（暗号化されたまま）。無効時は `disabled.txt` のみ
+- プロファイルは、配布元のパッケージの置き場（`~/.mozilla/firefox`、`~/.config/google-chrome` 等）のほか、snap（`~/snap/firefox/common/.mozilla/firefox`、`~/snap/chromium/common/chromium`）と Flatpak（`~/.var/app/<アプリ ID>/...`。Firefox、Chrome、Chromium、Brave、Edge）の置き場も見る（0.4.2）。出力のディレクトリ名は `firefox-snap_<ユーザー>_<プロファイル>`、`chrome-flatpak_<ユーザー>_<プロファイル>` のように置き場を含む。Ubuntu 22.04 以降のデスクトップは Firefox が snap で入るため、0.4.1 までは full モードでも Firefox の履歴が取れなかった（第三者検証の指摘 4）
+- Firefox のプロファイルは、名前によらず、履歴か Cookie の DB または `prefs.js` があるディレクトリを対象にする（0.4.1 までは `*.default*` と `*release*` の名前だけ）
 - `custom_environment/`: init 別のサービス一覧、パッケージ一覧、SELinux / AppArmor の状態、`/opt/*/conf` 等の設定、`~/.config` の一覧。パッケージ管理のログは 0.4.0 から `logs/` のみ
 - `cloud_metadata/`: インスタンス ID、種別、リージョン、ネットワーク、IAM ロール名、user-data。無効時は `disabled.txt`、検出なしは `no_cloud.txt`
 
@@ -591,12 +608,19 @@ HTTPS_PROXY=http://user:<redacted>@proxy:3128/
 
 ファイル単位で収集しません。コピーした後に消すのではなく、**出力先に一度も書きません**（消した鍵が出力先の媒体に残るため）。除外したファイルのパスは各モジュールの `excluded_files.txt` に残します。
 
-- 中身に `-----BEGIN ... PRIVATE KEY-----`（PEM の各種、OpenSSH）、`-----BEGIN PGP PRIVATE KEY BLOCK-----`（PGP。0.4.0 の第三者検証で漏れていた）、または PuTTY の鍵形式を含むファイル（`/etc/ssh`、`/etc/containers`、`/etc/libvirt`、`/etc/pve`、`/etc/lxc`、`/etc/xen`、`/etc/NetworkManager`、`/etc/systemd/network`、エージェントの設定、**ユーザーのホームから取るものすべて**、`/opt/*/conf` `/usr/local/etc` `/etc/opt`、root しか変えられないリンクの先）。名前に依らない（`HostKey` で別名を付けたホスト鍵も含む）
+- 中身に `-----BEGIN ... PRIVATE KEY-----`（PEM の各種、OpenSSH）、`-----BEGIN PGP PRIVATE KEY BLOCK-----`（PGP。0.4.0 の第三者検証で漏れていた）、または PuTTY の鍵形式を含むファイル（`/etc/ssh`、`/etc/containers`、`/etc/libvirt`、`/etc/pve`、`/etc/lxc`、`/etc/xen`、`/etc/NetworkManager`、`/etc/systemd/network`、エージェントの設定、root しか変えられないリンクの先）。名前に依らない（`HostKey` で別名を付けたホスト鍵も含む）
+- **ユーザーのホームから取るもの、`/opt/*/conf` `/usr/local/etc` `/etc/opt`** は、ファイルごと除くのではなく、**秘密鍵の本体だけを伏せて残りを写す**（0.4.2）。0.4.1 は、目印の文字列が 1 か所あるだけでファイル全体を対象外にしていたので、鍵を探す `grep -r -- "-----BEGIN RSA PRIVATE KEY-----"` を打った攻撃者の履歴が丸ごと取れず、1 行足すだけで履歴や `.bashrc` を収集から外せた（第三者検証の指摘 1）。伏せるのは次のもので、伏せた行は `<redacted: N line(s) of private key material>` に置き換える。BEGIN と END の行、前後のコマンドや設定は残る
+  - BEGIN の行の後に続く、base64 だけの行（最初の行は 40 文字以上。実物は 64〜76 文字）。40 文字未満の base64 の行は鍵の最後の行とみなして、そこで終わる
+  - 1 行に書かれた鍵（JSON や環境変数で改行を `\n` と書いたもの）の、BEGIN と END の間
+  - PuTTY の鍵の `Private-Lines: N` に続く N 行
+  - 伏せたファイルは `excluded_files.txt` に理由 `key_masked` で残り、WARN になる。目印があるだけで伏せる所が無いファイルは、原本と同じバイト列で写り、記録も WARN も無い
+  - NUL を含むファイル（バイナリ）に目印がある場合は、伏せられないので書かない（理由 `secret`、詳細に binary）
+  - 読むときは、開いたものがその場所にある通常ファイルそのものであること（デバイス番号と inode）を確かめる。確かめた後にリンクへ差し替えられても、リンクの先は読まない
 - 名前で判定するもの: `secrets/` `priv/` の配下、`*.key` `*.pw` `*.keyring` `*.p12` `*.pfx` `*.jks` `*.base64` `authkey` `auth.json` `ssh_host_*_key` `master-key.aes` `passwd.db`（libvirt の SASL のパスワード DB）`*sasldb*`
 - 具体的には: `/etc/libvirt/secrets/`（libvirt の鍵の値）、`/etc/libvirt/passwd.db`、`/etc/pve/priv/`（Proxmox のクラスタ鍵、パスワードハッシュ、API トークン、ストレージのパスワード）、`/etc/pve/**/*.key`（Web UI の TLS 秘密鍵）、`/etc/containers/auth.json`
 - ユーザーの SSH 秘密鍵（`~/.ssh` は公開鍵と設定の決まった名前だけをコピーする。ファイル名の一覧は残る）
-- **ユーザーのホームの中のリンクの先**（7 章冒頭）。0.4.0 では、一般ユーザーが `~/.ssh/known_hosts -> /etc/ssh/ssh_host_ed25519_key` や `~/.bash_history -> /root/.ssh/id_ed25519` を置くだけで、root で動く本ツールがリンクをたどり、秘密鍵を収集物に書いていた（第三者検証の指摘 1）。いまは、リンクをたどらないことと、中身の秘密鍵の検査の二重で防ぐ。片方が将来壊れても、もう片方で止まる
-- システム側のリンクは、リンクとその場所が root しか変えられない場合（実際の所有者と権限で確かめる）だけたどる。`/var/log` のように root 以外のグループが書けるディレクトリのリンクはたどらない
+- **ユーザーのホームの中のリンクの先**（7 章冒頭）。0.4.0 では、一般ユーザーが `~/.ssh/known_hosts -> /etc/ssh/ssh_host_ed25519_key` や `~/.bash_history -> /root/.ssh/id_ed25519` を置くだけで、root で動く本ツールがリンクをたどり、秘密鍵を収集物に書いていた（第三者検証の指摘 1）。いまは、リンクをたどらないことと、中身の秘密鍵の本体を伏せることの二重で防ぐ。片方が将来壊れても、もう片方で止まる
+- システム側のリンクは、行き先を root しか変えられない場合（実際の所有者と権限で確かめる）だけたどる。リンクの先がさらにリンクなら、途中のリンク 1 つ 1 つについて、それのあるディレクトリが root しか書けないことを確かめる（0.4.2）。0.4.1 は最初のリンクの場所と最終的な行き先だけを見ていたので、root が置いた `/etc/hosts.allow -> /home/bob/hosts.allow` の先に利用者がリンクを足すと、root しか読めないファイルの中身が写った（第三者検証の指摘 2）。ログの置き場へのリンクの扱いは 4.1 節
 - `~/.docker/config.json`、`~/.kube/config`（存在のみ記録）
 - Kubernetes の秘密鍵と kubeconfig（`/etc/kubernetes/pki/*.key`、`/etc/kubernetes/*.conf`）
 - `virsh secret-get-value` は実行しない。`/var/lib/libvirt/qemu/domain-*/master-key.aes` はコピー対象の範囲外
@@ -645,7 +669,7 @@ ldir-toolkit/
 |---|---|
 | `log_info` `log_warn` `log_error` `log_success` `log_debug` | ログ出力（6.3 節） |
 | `safe_copy <src> <dst>` | root しか書けない場所（`/etc` 等）からの、属性を保ったコピー。対象が無ければ DEBUG を残して戻る。シンボリックリンクは、リンクとその場所が root しか変えられない場合だけリンク先の内容をコピーし（秘密鍵・FIFO 等は除く）、`_symlinks.txt` に記録する |
-| `ldir_copy_user_files <基点> <ラベル> <記録> <相対パス> <コピー先>...` | ユーザーが書ける場所の下のファイルを、リンクをたどらずにコピーする（7 章冒頭の規則）。コピー先の `{label}` は `ldir_item_label` で置き換える。取らなかったものは `<記録>`（`excluded_files.txt`）に残る |
+| `ldir_copy_user_files <基点> <ラベル> <記録> <相対パス> <コピー先>...` | ユーザーが書ける場所の下のファイルを、リンクをたどらずにコピーする（7 章冒頭の規則）。コピー先の `{label}` は `ldir_item_label` で置き換える。取らなかったものは `<記録>`（`excluded_files.txt`）に残る。`LDIR_USER_COPY_REDACT=1` を付けて呼ぶと、`redact_config` を通して書く（ユーザーごとの `VirtualBox.xml`） |
 | `ldir_copy_user_tree <基点> <ラベル> <記録> <相対のディレクトリ> <コピー先>` | 同じ規則でディレクトリを丸ごとコピーする（通常ファイルとディレクトリだけ） |
 | `ldir_item_label <ホームのラベル> <パス>` | 出力の名前に使うラベル（7 章冒頭）。ホームのラベルが `@...` ならファイルの持ち主を前に付ける |
 | `capture <file> <cmd> [引数...]` | コマンド出力を保存。非 0 終了は WARN（`run_limited` の打ち切りは「timed out」と書く）、コマンドが無ければファイルにその旨を記録。**モジュールでは `cmd > file 2>&1` を直接書かず、これを使う** |
@@ -719,8 +743,10 @@ CI（`.github/workflows/ci.yml`）は push と pull request のたびに、lint�
 - QEMU の `secret,...,data=` は、プロセスの一覧（`ps`、`/proc/<PID>/cmdline`、`hypervisor_processes.tsv`）には平文で残る（8.3 節）
 - **ホームの中のリンクはたどらない**。リンクで置かれた設定ファイル（dotfiles の管理ツールで `~/.bashrc -> ~/dotfiles/bashrc` 等にしている場合）は中身を取らず、リンクとリンク先だけが `excluded_files.txt` に残る。リンク先が必要なら、パスを見て別途取る
 - ホームの持ち主が読めないファイルへのリンクの判定（WARN）は、所有者と other の権限だけで見る（グループの権限は見ない）。グループで読めるファイルへのリンクも WARN になり得る
-- 別の持ち主のファイルへのハードリンクは、リンク数が 2 以上で持ち主がホームの持ち主と違うものだけを除く。ホームの持ち主のファイルへのハードリンクは通常のファイルとして取る
-- システム側のリンクは、リンクのある場所が root しか書けない場合だけたどる。リンク先のファイルを直接含むディレクトリはサービスの持ち物でもよい（`/etc/resolv.conf` の先の `/run/systemd/resolve`）。そこでの差し替えは、たどらないコピー（`cp -a`）、時間の上限、写した後の確認で防ぐが、`fs.protected_hardlinks` が無効なホストで、そのサービスのユーザーが他人のファイルへのハードリンクに差し替えた場合は、秘密鍵（中身の検査で止まる）以外の中身が写り得る
+- 別の持ち主のファイルへのハードリンクは、リンク数が 2 以上で持ち主がホームの持ち主と違うものだけを除く。ホームの持ち主のファイルへのハードリンクは通常のファイルとして取る。**リンク数を正しく返さないファイルシステム**（Docker のコンテナのルート等の overlayfs は、ハードリンクでもリンク数 1 を返すことがある）では、この判定は働かない（0.4.1 の第三者検証で確認）。一般ユーザーが他人のファイルへのハードリンクを作るには `fs.protected_hardlinks` が無効である必要がある
+- **秘密鍵の本体を伏せる処理は、鍵の形（BEGIN の行の後に 40 文字以上の base64 の行）で判定する**。途中で折り返しの無い独自の書式、base64 でない形で書かれた鍵は伏せられない。逆に、BEGIN の行の直後にある 40 文字以上の base64 だけの行は、鍵でなくても伏せる（その次の、空白や記号を含む行からは残る）。受け渡しの前の確認は手順書 4 章
+- Firefox / Chromium 系のプロファイルは決まった置き場（配布元のパッケージ、snap、Flatpak）だけを見る。`--profile` で別の場所に置いたもの、snap の Brave 等は対象外
+- システム側のリンクは、たどるリンクのある場所がどれも root しか書けない場合だけたどる。最後に着いたファイルを直接含むディレクトリはサービスの持ち物でもよい（`/etc/resolv.conf` の先の `/run/systemd/resolve`）。そこでの差し替えは、たどらないコピー（`cp -a`）、時間の上限、写した後の確認で防ぐが、`fs.protected_hardlinks` が無効なホストで、そのサービスのユーザーが他人のファイルへのハードリンクに差し替えた場合は、秘密鍵（中身の検査で止まる）以外の中身が写り得る
 - `copy_config_tree`（`/etc/ssh` `/etc/libvirt` `/etc/pve` 等）は、root しか書けないディレクトリを前提にしている。ツリーの中のファイルを、調べた後に差し替えられる競合は防いでいない（root 以外は書けないため）
 - `/etc/systemd/system` 等、`safe_copy` でディレクトリごとコピーするものは、中のリンクをリンクのまま写す（たどらない）。中身の秘密鍵の検査はしない（root しか書けない場所のため）
-- 出力先が満杯になったときに書いていたファイル（コマンドの出力等）は途中までのことがある（3.2 節）。満杯の検出は、モジュールの終わりごとに新しいファイルを書けるかで見る。モジュールの途中で満杯になり、その後に空きが戻った場合（大きなファイルのコピーが失敗して消された等）は検出せず、そのファイルは `copy_failed` 等として記録される
+- 出力先が満杯になったときに書いていたファイル（コマンドの出力等）は途中までのことがある（3.2 節）。満杯の検出は、モジュールの終わりごとに新しいファイルを書けるかで見る。モジュールの途中で満杯になり、その後に空きが戻った場合（大きなファイルのコピーが失敗して消された等）は検出せず、そのファイルは `copy_failed` 等として記録される（終了コードは `0` のまま）。このとき出力先の空きがそのファイルに足りなければ、WARN と記録に空きと必要な大きさを書く（0.4.2。例: `only 56.5 MB free on the output device, the file needs 66.8 MB`）

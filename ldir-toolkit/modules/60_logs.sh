@@ -43,10 +43,12 @@ CAP_BYTES=$(( ${LDIR_LOG_MAX_MB:-0} * 1048576 ))
 # journal のテキスト出力は件数で抑える（1 件 200 バイトを目安に、上限 MB から換算）。
 # LDIR_JOURNAL_TEXT_MAX_LINES で件数を直接指定できる（0 = 上限なし）
 JOURNAL_MAX_LINES=$(( ${LDIR_LOG_MAX_MB:-0} * 5000 ))
+# 注記に書く「件数を決めた設定」（v0.4.1 までは、環境変数で決めたときも --log-max-mb と書いていた）
+JOURNAL_LIMIT_BY="--log-max-mb ${LDIR_LOG_MAX_MB:-0}"
 case "${LDIR_JOURNAL_TEXT_MAX_LINES:-}" in
     "") ;;
     *[!0-9]*) log_warn "[60_logs] LDIR_JOURNAL_TEXT_MAX_LINES='${LDIR_JOURNAL_TEXT_MAX_LINES}' is not a number; using ${JOURNAL_MAX_LINES}" ;;
-    *) JOURNAL_MAX_LINES=$((10#${LDIR_JOURNAL_TEXT_MAX_LINES})) ;;
+    *) JOURNAL_MAX_LINES=$((10#${LDIR_JOURNAL_TEXT_MAX_LINES})); JOURNAL_LIMIT_BY="LDIR_JOURNAL_TEXT_MAX_LINES" ;;
 esac
 
 # --- バイナリの journal（テキスト出力で落ちるフィールド _EXE, _CMDLINE, _UID 等も残る）---
@@ -54,10 +56,10 @@ esac
 # 1 ファイル 128 MB まで育つため、ログ群の既定 100 MB では最新のファイルが必ず超える）
 log_info "Collecting the binary journal"
 JOURNAL_BIN=""
-LDIR_LOG_GROUP_CAP_MB="${LDIR_JOURNAL_MAX_MB:-0}" \
+LDIR_LOG_GROUP_CAP_MB="${LDIR_JOURNAL_MAX_MB:-0}" LDIR_LOG_GROUP_CAP_OPT="--journal-max-mb" \
     collect_log_group journal         "${LR}/var/log" "${LOG_DIR}" "${LOG_DIR}" 'journal'
 [[ ${LDIR_LOG_GROUP_COLLECTED:-0} -gt 0 ]] && JOURNAL_BIN="logs/journal/"
-LDIR_LOG_GROUP_CAP_MB="${LDIR_JOURNAL_MAX_MB:-0}" \
+LDIR_LOG_GROUP_CAP_MB="${LDIR_JOURNAL_MAX_MB:-0}" LDIR_LOG_GROUP_CAP_OPT="--journal-max-mb" \
     collect_log_group journal_runtime "${LR}/run/log" "${LOG_DIR}/run_log" "${LOG_DIR}" 'journal'
 [[ ${LDIR_LOG_GROUP_COLLECTED:-0} -gt 0 ]] && JOURNAL_BIN="${JOURNAL_BIN}${JOURNAL_BIN:+ and }logs/run_log/journal/"
 
@@ -100,7 +102,7 @@ journal_export() {
         return 0
     fi
     if [[ ${JOURNAL_MAX_LINES} -gt 0 && ${entries} -ge ${JOURNAL_MAX_LINES} ]]; then
-        mark_partial "$f" "reached the limit of ${JOURNAL_MAX_LINES} entries (--log-max-mb ${LDIR_LOG_MAX_MB}): the newest ${JOURNAL_MAX_LINES} entries were kept;" \
+        mark_partial "$f" "reached the limit of ${JOURNAL_MAX_LINES} entries (${JOURNAL_LIMIT_BY}): the newest ${JOURNAL_MAX_LINES} entries were kept;" \
             "the oldest entries of the period are NOT in this file." "${note[@]}"
         log_warn "[60_logs] journal export ${name} reached the ${JOURNAL_MAX_LINES}-entry limit; the oldest entries of the period are not in it"
     fi
