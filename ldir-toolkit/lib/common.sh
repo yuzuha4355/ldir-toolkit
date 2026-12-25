@@ -251,6 +251,79 @@ capture_try() {
     "$@" > "$out" 2>&1
 }
 
+# capture_masked [--no-stderr] <出力ファイル> <フィルタ> <コマンド> [引数...]
+# コマンドの出力を、秘匿値を伏せるフィルタ（redact_config・redact_env・ldir_json_mask）に
+# 通しながら書く。伏せる前の値は、一時ファイルとしても出力先に一度も書かない。
+#   - 成功: <出力ファイル> を書いて 0 を返す
+#   - 失敗・時間切れ: 途中までの出力（伏せたもの）に、何が起きたかの見出しを付けて
+#     <出力ファイル>.failed.txt に書き、コマンドの終了コードを返す。WARN は呼び出し側が出す
+#   - 途中で止められた（時間切れ・シグナル）場合、最後の行は書きかけで欠けている。
+#     閉じ引用符の無い値は redact_config が伏せられない（値の終わりで判定する）ので、
+#     その 1 行は書かない
+#   - 標準エラーは出力に混ぜる。--no-stderr で捨てる（JSON の出力を壊さないため）
+#   - .failed.txt の見出しにはコマンド行をそのまま書く。秘匿値を引数で渡さないこと
+#     （今の呼び出しは UUID・名前・API の URL だけ）
+# 伏せた出力はいったん変数で受け、成功か失敗かが分かってから 1 度だけ書く。一時ファイルを
+# 使うと、書きかけの最後の行（伏せられていないかもしれない）が出力先に一度書かれるため。
+# 対象は VM・コンテナの定義や API の応答（数 KB〜数 MB）で、変数で受けられる大きさ。
+# v0.4.2 までは、いったん <出力>.tmp に伏せずに書き、伏せた写しを作ってから消していた。
+# 消したファイルの中身は出力先の媒体から復元され得るうえ、コマンドが失敗・時間切れに
+# なると、伏せる前の途中までの出力がそのまま .failed.txt に残った（v0.4.2 の動作確認で
+# 再現）。ldir_is_secret_path の上の注記と同じ考え方で、伏せる前のものは書かない。
+capture_masked() {
+    local with_stderr=1
+    if [[ "$1" = "--no-stderr" ]]; then with_stderr=0; shift; fi
+    local out="$1" filter="$2"; shift 2
+    local failed="${out}.failed.txt" text st rc frc what cmd cut=0 nl=$'\n'
+    ensure_dir "$(dirname "$out")" || { log_warn "Failed to create dir for output: $out"; return 1; }
+    if ! have_cmd "$1"; then
+        echo "$1: command not available on this host" > "$failed"
+        return 127
+    fi
+    # 最後の行に「コマンドの終了コード フィルタの終了コード」を足して受け取る
+    # （コマンド置換の中の PIPESTATUS は外から見えないため）
+    if [[ ${with_stderr} -eq 1 ]]; then
+        text="$( { "$@" 2>&1 | "$filter"; printf '\n%s %s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}"; } )"
+    else
+        text="$( { "$@" 2>/dev/null | "$filter"; printf '\n%s %s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}"; } )"
+    fi
+    st="${text##*"${nl}"}"
+    text="${text%"${nl}"*}"
+    rc="${st%% *}"; frc="${st##* }"
+    [[ "${rc}" =~ ^[0-9]+$ ]] || rc=1
+    [[ "${frc}" =~ ^[0-9]+$ ]] || frc=1
+    # フィルタ自体が失敗した場合も、書けたものが全部とは言えないので失敗として扱う
+    if [[ ${rc} -eq 0 && ${frc} -ne 0 ]]; then rc=${frc}; fi
+    if [[ ${rc} -eq 0 ]]; then
+        printf '%s' "$text" > "$out" && return 0
+        log_warn "Failed to write ${out}"
+        return 1
+    fi
+    if [[ ${rc} -eq 124 ]]; then
+        what="timed out"; cut=1
+    elif [[ ${rc} -ge 128 ]]; then
+        what="was stopped by signal $((rc - 128))"; cut=1
+    else
+        what="failed (exit ${rc})"
+    fi
+    cmd="$*"
+    [[ "$1" = "run_limited" ]] && cmd="${*:3} (time limit ${2}s)"
+    if [[ ${cut} -eq 1 && "${LDIR_REDACT_SECRETS:-1}" = "1" ]]; then
+        # 書きかけの最後の行を除く
+        text="${text%"${nl}"}"
+        if [[ "$text" == *"${nl}"* ]]; then text="${text%"${nl}"*}${nl}"; else text=""; fi
+    fi
+    {
+        echo "# command ${what}: ${cmd}"
+        if [[ "${LDIR_REDACT_SECRETS:-1}" = "1" ]]; then
+            echo "# the output below was masked before it was written (SPECIFICATION 8.1)"
+            [[ ${cut} -eq 0 ]] || echo "# the command was stopped while writing: its last line may be cut off, so it is not kept"
+        fi
+        printf '%s' "$text"
+    } > "$failed"
+    return ${rc}
+}
+
 # コマンド出力を保存（出力ファイルの親ディレクトリを自動作成）
 save_command_output() {
     local cmd="$1"
@@ -929,6 +1002,11 @@ ldir_json_split() {
     sed -e 's/,"/,\
 "/g' -e 's/{"/{\
 "/g'
+}
+
+# ldir_json_mask: 1 行の JSON を項目ごとの行に分けてから秘匿値を伏せる（capture_masked のフィルタ用）
+ldir_json_mask() {
+    ldir_json_split | redact_config
 }
 
 # ---------------------------------------------------------------------------
