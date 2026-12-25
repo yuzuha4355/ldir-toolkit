@@ -1,6 +1,6 @@
 # LDIR-Toolkit 仕様書
 
-対象バージョン: 0.4.2
+対象バージョン: 0.4.3
 
 この文書は、収集ツール `ldir-collect.sh` が「何を・どの順で・どこへ」出力するかを定めます。
 実施の手順は [PROCEDURE.md](PROCEDURE.md) を参照してください。
@@ -402,7 +402,7 @@ LXC / LXD / Incus / Proxmox VE のコンテナは `virtualization/` が扱いま
 | パス | 内容 |
 |---|---|
 | `docker/` `podman/` | `version.txt` `info.txt` `ps_all.txt` `images.txt` `networks.txt` `volumes.txt` `network_inspect.json` |
-| `<cli>/inspect/<ID>.json` | コンテナの詳細。`Env` の秘匿値はマスク。取得に失敗した場合は `.json` を作らず `<ID>.inspect_failed.txt` を残す |
+| `<cli>/inspect/<ID>.json` | コンテナの詳細。`Env` の秘匿値はマスク。取得に失敗した場合は `.json` を作らず `<ID>.inspect_failed.txt` を残す（何が起きたかの見出しと、届いた分を伏せたもの。8.1 節） |
 | `<cli>/inspect/<ID>.diff.txt` | イメージからのファイル変更点 |
 | `<cli>/risk_summary.tsv` | 特権・PID / ネットワーク名前空間の共有・追加 capabilities・ホストのマウントを 1 行にまとめたもの |
 | `<cli>/inspect/<ID>.top.txt` `<ID>.logs_tail.txt` | full のみ。プロセスとログ末尾 1000 行 |
@@ -450,6 +450,7 @@ LXC / LXD / Incus / Proxmox VE のコンテナは `virtualization/` が扱いま
 方針:
 
 - 管理コマンド（`virsh` `qm` `pct` `pvesm` `xl` `VBoxManage` `curl`）はすべて `LDIR_VIRT_TIMEOUT` 秒で区切る。デーモンが応答しない場合は WARN を出し、以降の問い合わせを省く
+- VM の定義・API の応答は、伏せながら書く。失敗・時間切れの場合は、届いた分を伏せて `<出力>.failed.txt` に残す（何が起きたかの見出し付き。8.1 節）
 - libvirt のソケットが無ければ `virsh` は使わない（クライアントだけが入っているホスト）
 - `/etc/pve` は FUSE（pmxcfs）なので、10 秒以内に応答しなければコピーしない（WARN）
 - VM のディスクイメージ、メモリのスナップショット、保存状態（`*.save`）の中身は取らない。パス・存在・サイズのみ
@@ -574,6 +575,10 @@ HTTPS_PROXY=http://user:<redacted>@proxy:3128/
 `MAX_TOKENS` のように秘匿値でない変数も、名前が一致すれば伏せます。
 
 **VM 定義・ハイパーバイザの設定**（0.4.0）・**ネットワークの設定**（0.4.1）: 上と同じ名前の規則に、`user-data` `vendor-data`（cloud-init）、`environment.*`（LXD / Incus のコンテナに渡す環境変数）、`psk` `PrivateKey` `PresharedKey` `wep-key0`〜（NetworkManager、systemd-networkd、WireGuard）を加えて、次の形の値を伏せます。対象は `/etc/libvirt` `/etc/pve` `/etc/lxc` `/var/lib/lxc/*/config` `/etc/xen` エージェントの設定、`/etc/NetworkManager` `/etc/systemd/network`、管理コマンドの出力です。
+
+**伏せる処理は、書く前に行います**（0.4.3）。管理コマンドの出力（`virsh dumpxml` 等、LXD / Incus の API の応答、`docker inspect`）は伏せるフィルタを通してから書き、伏せる前の値を一時ファイルとしても出力先に書きません。消したファイルの中身は、出力先の媒体から復元され得るためです。コマンドが失敗・時間切れになった場合は、途中までの出力を伏せてから `<出力>.failed.txt` に残します（先頭に何が起きたかの見出し）。時間切れ等で途中で止められた出力の最後の行は、値の途中で切れていると伏せられない（値の終わりの引用符で判定するため）ので、書きません。
+
+0.4.0〜0.4.2 は、伏せる前の出力を一時ファイル（`<出力>.tmp` `.api.tmp` `.inspect.tmp`）に書いてから伏せて消していました。問い合わせが失敗・時間切れになると、伏せる前の途中までの出力がそのまま `.failed.txt` に残りました（v0.4.2 の動作確認で再現。SPICE のパスワード、`<qemu:env>` の値、Incus の `environment.*` と user-data）。
 
 伏せて書いた写しは、伏せる値が無くても awk を通すため、原本とバイト単位では一致しません（末尾に改行が無いファイルには改行が 1 つ足される）。更新日時は原本に合わせます。原本と突き合わせる必要がある場合は、`--no-redact` で取り直すか、原本のハッシュを別途取ってください。
 

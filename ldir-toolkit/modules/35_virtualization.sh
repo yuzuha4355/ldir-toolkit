@@ -78,25 +78,16 @@ budget_ok() {
 }
 
 # capture_redacted <出力> [--json] <コマンド...>
-# 時間制限付きで実行し、秘匿値を伏せて保存する。失敗したら .failed.txt に残して WARN。
+# 時間制限付きで実行し、秘匿値を伏せながら保存する（伏せる前の出力は出力先に書かない）。
+# 失敗・時間切れなら、途中までの出力を伏せて .failed.txt に残し、WARN。
 capture_redacted() {
     local out="$1"; shift
-    local json=0 tmp
-    if [[ "$1" = "--json" ]]; then json=1; shift; fi
-    tmp="${out}.tmp"
-    ensure_dir "$(dirname "$out")"
-    if capture_try "$tmp" run_limited "$T" "$@"; then
-        if [[ ${json} -eq 1 ]]; then
-            ldir_json_split < "$tmp" | redact_config > "$out"
-        else
-            redact_config < "$tmp" > "$out"
-        fi
-        rm -f "$tmp"
-        return 0
-    fi
-    mv -f "$tmp" "${out}.failed.txt" 2>/dev/null
+    local filter=redact_config rc=0
+    if [[ "$1" = "--json" ]]; then filter=ldir_json_mask; shift; fi
+    capture_masked "$out" "$filter" run_limited "$T" "$@" || rc=$?
+    [[ ${rc} -eq 0 ]] && return 0
     log_warn "[35_virtualization] Command failed or timed out: $* -> ${out##*/}.failed.txt"
-    return 1
+    return ${rc}
 }
 
 # 前後の空白を取り除く（virsh の --name / --uuid の出力。版によって後ろに空白が詰まる）
@@ -480,7 +471,7 @@ fi
 # environment.*、パスワード類）を伏せる。
 lxd_like() {
     local name="$1" sock="$2" logdir="$3"
-    local dir="${H_DIR}/${name}" tmp
+    local dir="${H_DIR}/${name}"
     [[ -e "${R}${sock}" ]] || return 0
     HOST_FOUND=1
     ensure_dir "$dir"
@@ -491,16 +482,16 @@ lxd_like() {
         log_warn "[35_virtualization] ${name} is present but curl is missing; instances not listed"
         return 0
     fi
+    # 応答は伏せながら書く（伏せる前の応答は出力先に書かない）。失敗・時間切れなら、
+    # 途中までの応答を伏せて <出力>.failed.txt に残す
     lxd_api() {
         local out="$1" path="$2"
-        tmp="${dir}/.api.tmp"
-        if run_limited "$T" curl -sS --unix-socket "${R}${sock}" "http://${name}${path}" > "$tmp" 2>&1 \
-            && ! grep -q '"type":"error"' "$tmp"; then
-            ldir_json_split < "$tmp" | redact_config > "${dir}/${out}"
-            rm -f "$tmp"
-            return 0
+        if capture_masked "${dir}/${out}" ldir_json_mask \
+            run_limited "$T" curl -sS --unix-socket "${R}${sock}" "http://${name}${path}"; then
+            # API がエラーの文書（{"type":"error",...}）を返した場合は、失敗として残す
+            grep -q '"type":"error"' "${dir}/${out}" || return 0
+            mv -f "${dir}/${out}" "${dir}/${out}.failed.txt" 2>/dev/null
         fi
-        mv -f "$tmp" "${dir}/${out}.failed.txt" 2>/dev/null
         return 1
     }
     if ! lxd_api server.json "/1.0"; then

@@ -416,6 +416,49 @@ check "capture_host: the file says why" grep -q 'inside a container' "${WORK}/ca
 CONTAINER_TYPE=none capture_host "${WORK}/cap/host2.txt" sh -c 'exit 1'
 check "capture_host: failure on a host is a WARN" grep -q '^\[WARN\]' "${LDIR_MODULE_LOG}"
 
+echo "== capture_masked: secrets are masked before anything is written (v0.4.2 動作確認の課題 1, 2) =="
+# 0.4.2 までは、伏せる前の出力を <出力>.tmp に書いてから伏せて消していた（媒体から復元され得る）。
+# 失敗・時間切れでは、その伏せる前の出力がそのまま .failed.txt に残った
+CM="${WORK}/cm"
+# 値を出すコマンドはファイルにする（.failed.txt の見出しにはコマンド行が入るため、
+# コマンド行に値を書くと、それが見出しに出る。実際の呼び出しでもコマンド行に秘匿値は無い）
+CMB="${WORK}/cm_bin"; mkdir -p "${CMB}"
+printf '%s\n' 'echo GH_TOKEN=canary-cm-ok' 'echo PATH=/usr/bin' > "${CMB}/ok.sh"
+printf '%s\n' 'echo DB_PASSWORD=canary-cm-fail' 'echo boom >&2' 'exit 3' > "${CMB}/fail.sh"
+cat > "${CMB}/cut.sh" << 'CMEOF'
+echo "<graphics passwd='canary-cm-done'/>"
+printf '%s' "<qemu:env name='API_TOKEN' value='canary-cm-cut"
+exec sleep 5
+CMEOF
+rc=0; capture_masked "${CM}/ok.txt" redact_env sh "${CMB}/ok.sh" || rc=$?
+check "success: returns 0" test "${rc}" -eq 0
+check "success: the value is masked" grep -qx 'GH_TOKEN=<redacted:12 chars>' "${CM}/ok.txt"
+check "success: other lines are kept" grep -qx 'PATH=/usr/bin' "${CM}/ok.txt"
+check_not "success: no .part or .failed.txt is left" bash -c "ls -A '${CM}' | grep -qE 'part|failed'"
+rc=0; capture_masked "${CM}/fail.txt" redact_env sh "${CMB}/fail.sh" || rc=$?
+check "failure: returns the command's exit status" test "${rc}" -eq 3
+check_not "failure: no output file that reads as collected" test -e "${CM}/fail.txt"
+check "failure: .failed.txt says what happened" grep -q '^# command failed (exit 3): sh .*fail.sh$' "${CM}/fail.txt.failed.txt"
+check "failure: the partial output is kept, masked" grep -qx 'DB_PASSWORD=<redacted:14 chars>' "${CM}/fail.txt.failed.txt"
+check "failure: the error message is kept" grep -qx 'boom' "${CM}/fail.txt.failed.txt"
+rc=0; capture_masked "${CM}/cut.xml" redact_config run_limited 1 sh "${CMB}/cut.sh" || rc=$?
+check "timeout: returns 124" test "${rc}" -eq 124
+check "timeout: .failed.txt says it timed out, with the time limit" grep -q '^# command timed out: sh .*cut.sh (time limit 1s)$' "${CM}/cut.xml.failed.txt"
+check "timeout: complete lines are kept, masked" grep -q "passwd='<redacted" "${CM}/cut.xml.failed.txt"
+check_not "timeout: the line cut off mid-value is not kept" grep -q 'qemu:env' "${CM}/cut.xml.failed.txt"
+check_not "no secret value in any file written" grep -rq 'canary-cm-' "${CM}"
+check_not "nothing but the result is written (no .part or .tmp files)" bash -c "ls -A '${CM}' | grep -qE '\\.(part|tmp)$'"
+rc=0; capture_masked --no-stderr "${CM}/quiet.json" redact_env sh -c 'echo "[{}]"; echo noise >&2' || rc=$?
+check "--no-stderr: standard error is not mixed into the output" test "$(cat "${CM}/quiet.json")" = "[{}]"
+rc=0; capture_masked "${CM}/none.txt" redact_env ldir-no-such-command-xyz || rc=$?
+check "missing command: returns 127 and says so" bash -c "test ${rc} -eq 127 && grep -q 'not available' '${CM}/none.txt.failed.txt'"
+rc=0; LDIR_REDACT_SECRETS=0 capture_masked "${CM}/raw.txt" redact_env sh -c 'echo GH_TOKEN=keep-me' || rc=$?
+check "--no-redact: values are kept as they are" grep -qx 'GH_TOKEN=keep-me' "${CM}/raw.txt"
+check "ldir_json_mask: keeps the API error marker that lxd_api looks for after masking" \
+    test "$(echo '{"type":"error","error":"not found","error_code":404}' | ldir_json_mask | grep -c '"type":"error"')" -eq 1
+check "ldir_json_mask: splits and masks one-line JSON" \
+    test "$(echo '{"type":"sync","environment.DB_PASS":"canary-cm-json"}' | ldir_json_mask | grep -c 'canary-cm-json')" -eq 0
+
 echo "== run_limited =="
 check "runs a command" run_limited 5 true
 check_not "propagates failure" run_limited 5 false
@@ -628,6 +671,97 @@ check "Incus (mock): instances are listed" grep -q '"name":"c1"' "${IV}/instance
 check "Incus (mock): security settings are kept" grep -q '"security.privileged":"true"' "${IV}/instances.json"
 check_not "Incus (mock): user-data and environment values are masked" grep -rqE 'canary-(ud|env)' "${WORK}/vo_incus/virtualization"
 check "Incus (mock): trusted certificates are listed" test -f "${IV}/certificates.json"
+
+echo "== 35_virtualization: nothing is written before it is masked (v0.4.2 動作確認の課題 1, 2) =="
+# rm が何もしない状態で動かす。伏せる前のものを出力先に書いてから消す作りなら、それが残る
+NOOP="${WORK}/noop_rm"; mkdir -p "${NOOP}"
+printf '#!/bin/sh\nexit 0\n' > "${NOOP}/rm"; chmod +x "${NOOP}/rm"
+rc=0; run_virt "${VL}" "${WORK}/vo_lv_noop" "${NOOP}:${MOCK}" || rc=$?
+check "libvirt (rm does nothing): the module exits 0" test "${rc}" -eq 0
+check "libvirt (rm does nothing): domain XML is saved" test -s "${WORK}/vo_lv_noop/virtualization/host/libvirt/domains/${UUID}/domain.xml"
+check_not "libvirt (rm does nothing): no secret value anywhere in the output" \
+    grep -rqE 'canary-(vncpw|globalpw|secretvalue|livepw|snappw|qemuenv|liveenv|saslpw|lxcenv)' "${WORK}/vo_lv_noop/virtualization"
+# virsh dumpxml が途中まで書いて止まる（libvirtd の応答が遅い）。最後の行は値の途中で切れている
+SLOW="${WORK}/mock_slowvirsh"; mkdir -p "${SLOW}"
+cat > "${SLOW}/virsh" << MOCKEOF
+#!/bin/sh
+if [ "\$1" = dumpxml ]; then
+    echo "<domain><graphics type='spice' passwd='canary-tmopw'/>"
+    printf '%s' "<qemu:env name='API_TOKEN' value='canary-cutenv"
+    exec sleep 30
+fi
+exec "${MOCK}/virsh" "\$@"
+MOCKEOF
+chmod +x "${SLOW}/virsh"
+start=${SECONDS}
+rc=0; run_virt "${VL}" "${WORK}/vo_lv_tmo" "${SLOW}:${MOCK}" LDIR_VIRT_TIMEOUT=2 || rc=$?
+LT="${WORK}/vo_lv_tmo/virtualization/host/libvirt/domains/${UUID}"
+check "libvirt (dumpxml times out mid-output): the module exits 0" test "${rc}" -eq 0
+check "libvirt (dumpxml times out mid-output): finishes within the time limit" test $(( SECONDS - start )) -lt 20
+check "libvirt (dumpxml times out mid-output): it is a WARN" grep -q '^\[WARN\].*domain.xml.failed.txt' "${WORK}/vo_lv_tmo/module.log"
+check "libvirt (dumpxml times out mid-output): .failed.txt says it timed out" grep -q '^# command timed out: virsh dumpxml' "${LT}/domain.xml.failed.txt"
+check "libvirt (dumpxml times out mid-output): the complete line is kept, masked" grep -q "passwd='<redacted" "${LT}/domain.xml.failed.txt"
+check_not "libvirt (dumpxml times out mid-output): the line cut off mid-value is not kept" grep -q 'qemu:env' "${LT}/domain.xml.failed.txt"
+check_not "libvirt (dumpxml times out mid-output): no domain.xml that reads as collected" test -e "${LT}/domain.xml"
+check_not "libvirt (dumpxml times out mid-output): no secret value anywhere in the output" \
+    grep -rqE 'canary-(tmopw|cutenv)' "${WORK}/vo_lv_tmo/virtualization"
+# Incus の API が途中まで答えて止まる
+SLOWC="${WORK}/mock_slowcurl"; mkdir -p "${SLOWC}"
+cat > "${SLOWC}/curl" << 'MOCKEOF'
+#!/bin/sh
+for a; do url="$a"; done
+case "$url" in
+    */1.0/instances*) printf '%s' '{"type":"sync","metadata":[{"name":"c1","config":{"environment.DB_PASS":"canary-slowenv","user.user-data":"#cloud-config\npassword: canary-slowud"}}'; exec sleep 30 ;;
+    */1.0) echo '{"type":"sync","metadata":{"api_version":"1.0"}}' ;;
+    *) echo '{"type":"sync","metadata":[]}' ;;
+esac
+MOCKEOF
+chmod +x "${SLOWC}/curl"
+rc=0; run_virt "${VI}" "${WORK}/vo_incus_tmo" "${NOOP}:${SLOWC}" LDIR_VIRT_TIMEOUT=2 || rc=$?
+IT="${WORK}/vo_incus_tmo/virtualization/host/incus"
+check "Incus (API times out mid-output): the module exits 0" test "${rc}" -eq 0
+check "Incus (API times out mid-output): it is a WARN" grep -q '^\[WARN\].*instance list failed' "${WORK}/vo_incus_tmo/module.log"
+check "Incus (API times out mid-output): .failed.txt says it timed out" grep -q '^# command timed out: curl' "${IT}/instances.json.failed.txt"
+check "Incus (API times out mid-output): what arrived is kept, masked" \
+    bash -c "grep -q '\"name\":\"c1\"' '${IT}/instances.json.failed.txt' && grep -q '\"environment.DB_PASS\":\"<redacted' '${IT}/instances.json.failed.txt'"
+check_not "Incus (API times out mid-output, rm does nothing): no secret value anywhere in the output" \
+    grep -rqE 'canary-slow(env|ud)' "${WORK}/vo_incus_tmo/virtualization"
+
+echo "== 30_containers: inspect is masked before it is written (v0.4.2 動作確認の課題 2) =="
+CMOD="${TOOLKIT}/modules/30_containers.sh"
+DK="${WORK}/mock_docker"; mkdir -p "${DK}"
+cat > "${DK}/docker" << 'MOCKEOF'
+#!/bin/sh
+case "$1" in
+    --version) echo "Docker version 27.0.0" ;;
+    info) echo "Server Version: 27.0.0" ;;
+    ps) case "$*" in *-aq*|*" -q"*) echo c0ffee01; echo c0ffee02 ;; *) echo "CONTAINER ID   IMAGE" ;; esac ;;
+    images|volume) echo "-" ;;
+    network) case "$*" in *inspect*) echo '[{"Name":"net1"}]' ;; *-q*) echo net1 ;; *) echo "net1 bridge" ;; esac ;;
+    inspect)
+        case "$*" in *--format*) echo "$2	/web	privileged=false"; exit 0 ;; esac
+        echo '[{"Id":"'"$2"'","Config":{"Env":['
+        echo '    "DB_PASSWORD=canary-dockerenv",'
+        echo '    "PATH=/usr/bin"'
+        [ "$2" = c0ffee02 ] && exit 1
+        echo ']}}]' ;;
+    diff) echo "C /etc" ;;
+    *) exit 1 ;;
+esac
+MOCKEOF
+chmod +x "${DK}/docker"
+mkdir -p "${WORK}/co_mock/metadata"
+rc=0; env -i PATH="${NOOP}:${DK}:${MINBIN}" LDIR_MODE=fast LDIR_MODULE_LOG="${WORK}/co_mock/module.log" \
+    "${MINBIN}/bash" "${CMOD}" "${WORK}/co_mock" > "${WORK}/co_mock/stdout.txt" 2>&1 || rc=$?
+CIN="${WORK}/co_mock/containers/docker/inspect"
+check "containers (mock docker): the module exits 0" test "${rc}" -eq 0
+check "containers (mock docker): inspect is saved" test -s "${CIN}/c0ffee01.json"
+check "containers (mock docker): the Env secret is masked" grep -q '"DB_PASSWORD=<redacted' "${CIN}/c0ffee01.json"
+check "containers (mock docker): a failed inspect leaves inspect_failed.txt" grep -q '^# command failed (exit 1): docker inspect c0ffee02' "${CIN}/c0ffee02.inspect_failed.txt"
+check "containers (mock docker): ... with what arrived, masked" grep -q '"DB_PASSWORD=<redacted' "${CIN}/c0ffee02.inspect_failed.txt"
+check_not "containers (mock docker): ... and no .json for it" test -e "${CIN}/c0ffee02.json"
+check "containers (mock docker): the failure is a WARN" grep -q '^\[WARN\].*inspect failed for 1 of 2' "${WORK}/co_mock/module.log"
+check_not "containers (mock docker, rm does nothing): no secret value anywhere in the output" grep -rq 'canary-dockerenv' "${WORK}/co_mock"
 
 echo "== user homes: links, FIFOs and devices are not followed (findings 1, 2, 7) =="
 # 対象ホストの一般ユーザーは、自分のホームに何でも置ける。root で動く収集がそれをたどると、

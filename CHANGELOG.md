@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] - 2026-12-25
+
+Fixes from a verification run of v0.4.2. **Security fix: update from 0.4.0, 0.4.1 or 0.4.2.**
+
+### Security
+- **A failed or timed-out query left its partial output unmasked in `*.failed.txt`.** When `virsh dumpxml`, `snapshot-dumpxml`, `net-dumpxml`, `pool-dumpxml`, `VBoxManage showvminfo` or `xl list -l` failed or ran into `LDIR_VIRT_TIMEOUT` (20 s) after printing part of its output, that part was moved as it was to `<file>.failed.txt`; the same happened to the LXD / Incus API (`instances.json.failed.txt` etc.). Reproduced with a slow `virsh` and a slow Incus API: SPICE passwords, `<qemu:env>` values, `environment.*` and cloud-init user-data stayed in clear. The partial output is now masked, and when the command was stopped (time limit, signal) its last line, which may be cut off in the middle of a value that the masking filter then cannot recognise, is not kept. The file starts with what happened (`# command timed out: virsh dumpxml <UUID> (time limit 20s)`)
+- **Unmasked output was written to the collection before it was masked.** The output of the commands above, of the LXD / Incus API and of `docker inspect` / `podman inspect` was written to a temporary file in the collection (`<file>.tmp`, `.api.tmp`, `inspect/.inspect.tmp`), masked into the final file and then deleted. Deleted data can be recovered from the output medium, and when the deletion failed the temporary file stayed in the collection. Output now goes through the masking filter before anything is written (`capture_masked` in `lib/common.sh`), the same rule that already applied to private keys (SPECIFICATION 8.1, 8.2)
+
+### Changed
+- `<ID>.inspect_failed.txt` says what happened (`# command failed (exit 1): docker inspect <ID> (time limit 20s)`) and holds what arrived, masked; it used to hold a fixed message only
+
+### Added
+- Unit tests that run the modules with an `rm` that does nothing: anything unmasked written to the collection and deleted afterwards would stay and be found. Tests for a `virsh` and an Incus API that stop in the middle of a value, and a mock `docker` for `30_containers`
+
 ## [0.4.2] - 2026-12-13
 
 Fixes from an independent review of v0.4.1 (17 test environments; all 14 findings against 0.4.0 were confirmed fixed).

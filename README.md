@@ -2,7 +2,7 @@
 
 Linux forensic data collection tool for incident response.
 
-[![Version](https://img.shields.io/badge/version-0.4.2-blue.svg)](https://github.com/yuzuha4355/ldir-toolkit/releases)
+[![Version](https://img.shields.io/badge/version-0.4.3-blue.svg)](https://github.com/yuzuha4355/ldir-toolkit/releases)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)]()
 
@@ -159,6 +159,13 @@ Per-user artifacts are collected for every home directory in the user database (
 With `--archive`, `[hostname]_[timestamp].tar.gz` and a `.sha256` file are written next to the directory.
 
 ---
+
+## What's New (v0.4.3)
+
+**Security fix for v0.4.0 to v0.4.2. Update from these versions.**
+
+- When a query to a hypervisor or container runtime failed or timed out (a slow libvirtd or incusd, for example), its partial output was kept **unmasked** in `*.failed.txt`: SPICE passwords and `<qemu:env>` values from `virsh dumpxml`, and `environment.*` and cloud-init user-data from the LXD / Incus API. It is now masked, and a last line cut off mid-value is not kept
+- The output of `virsh`, the LXD / Incus API and `docker inspect` was written unmasked to a temporary file in the collection, masked, and then deleted; the deleted data could be recovered from the output medium. Output is now masked before anything is written
 
 ## What's New (v0.4.2)
 
@@ -332,5 +339,5 @@ sudo make smoke   # real collection + integrity checks; run in a container or te
 
 ---
 
-**Version**: 0.4.2  
+**Version**: 0.4.3  
 **Maintainer**: [@yuzuha4355](https://github.com/yuzuha4355)

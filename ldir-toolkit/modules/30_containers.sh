@@ -69,22 +69,20 @@ collect_docker_like() {
     out "${dir}/volumes.txt" "$cli" volume ls || true
 
     # コンテナごとの詳細（特権、マウント、capabilities、起動コマンド）
-    local ids id n=0 f_inspect=0 f_diff=0 f_logs=0 raw
+    local ids id n=0 f_inspect=0 f_diff=0 f_logs=0
     ids="$(run_limited "${CMD_TIMEOUT}" "$cli" ps -aq --no-trunc 2>/dev/null)" || ids=""
     if [[ -n "$ids" ]]; then
         ensure_dir "${dir}/inspect"
-        raw="${dir}/inspect/.inspect.tmp"
         for id in $ids; do
             n=$((n + 1))
-            # inspect は秘匿値を伏せてから書く。失敗した場合に空の .json を
-            # 「取れた」ように残さない（v0.3.2 までは失敗が見えなかった）
-            if run_limited "${CMD_TIMEOUT}" "$cli" inspect "$id" > "$raw" 2>/dev/null; then
-                redact_env < "$raw" > "${dir}/inspect/${id}.json"
-            else
+            # inspect は秘匿値を伏せながら書く。伏せる前の Env を、一時ファイルとしても
+            # 出力先に書かない（0.4.2 までは .inspect.tmp に書いてから消していた）。
+            # 失敗した場合に空の .json を「取れた」ように残さない（v0.3.2 までは失敗が見えなかった）
+            if ! capture_masked --no-stderr "${dir}/inspect/${id}.json" redact_env \
+                run_limited "${CMD_TIMEOUT}" "$cli" inspect "$id"; then
                 f_inspect=$((f_inspect + 1))
-                echo "${cli} inspect failed or timed out" > "${dir}/inspect/${id}.inspect_failed.txt"
+                mv -f "${dir}/inspect/${id}.json.failed.txt" "${dir}/inspect/${id}.inspect_failed.txt" 2>/dev/null
             fi
-            rm -f "$raw"
             # イメージからの変更点（追加・改変されたファイル）
             capture_try "${dir}/inspect/${id}.diff.txt" run_limited "${CMD_TIMEOUT}" "$cli" diff "$id" \
                 || f_diff=$((f_diff + 1))
